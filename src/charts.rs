@@ -58,9 +58,9 @@ pub fn fonts(ctx: &Context) {
         } else {
             format!("{root}/Fonts/{file}")
         };
-        if let Ok(bytes) = std::fs::read(path) {
+        if let Some(blob) = crate::platform::font_blob(&path) {
             defs.font_data
-                .insert(label.into(), FontData::from_owned(bytes).into());
+                .insert(label.into(), FontData::from_blob(blob, 0).into());
             true
         } else {
             false

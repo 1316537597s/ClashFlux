@@ -62,6 +62,7 @@ pub struct App {
     cache: Overview,
     tick: u64,
     report: Ranking,
+    past: store::Totals,
     archive: Vec<Row>,
     counts: [u64; 6],
     dirty: bool,
@@ -132,6 +133,7 @@ impl App {
             cache: Overview::default(),
             tick: 0,
             report: Vec::new(),
+            past: store::Totals::new(),
             archive: vec![],
             counts: [0; 6],
             dirty: true,
@@ -175,6 +177,7 @@ impl App {
     }
     pub fn release_window(&mut self) -> bool {
         self.logo = None;
+        self.past = store::Totals::new();
         self.minimized = false;
         self.report = Vec::new();
         self.archive = Vec::new();
@@ -225,6 +228,7 @@ impl App {
         if reload {
             self.archive = Vec::new();
             self.report = Vec::new();
+            self.past = store::Totals::new();
             self.cache.apps = Vec::new();
             self.cache.sites = Vec::new();
             self.cache.points = Vec::new();
@@ -293,7 +297,26 @@ impl App {
             }
             if (2..=5).contains(&self.page) {
                 let kind = if self.page == 5 { 0 } else { self.page - 1 };
-                let mut list = self.db.usage(self.scope, kind, a, b, &self.related)?;
+                let mut list = if kind != 0 && a < day && day <= b {
+                    // In a live report only today changes. A new filter, cleanup,
+                    // settings change or midnight invalidates the closed days.
+                    if reload {
+                        self.past = self.db.totals(
+                            self.scope,
+                            kind,
+                            a,
+                            day.pred_opt().unwrap(),
+                            &self.related,
+                        )?;
+                    }
+                    let mut totals = self.past.clone();
+                    for (name, flow) in self.db.totals(self.scope, kind, day, b, &self.related)? {
+                        *totals.entry(name).or_default() += flow;
+                    }
+                    store::ranked(totals)
+                } else {
+                    self.db.usage(self.scope, kind, a, b, &self.related)?
+                };
                 if self.page == 3 && self.related.is_empty() && self.group {
                     if self.domain.is_empty() {
                         list = merge_domains(list)
@@ -1119,4 +1142,47 @@ fn closing_releases_view_and_reopen_flushes_pending_totals() {
     app.cfg.background = false;
     let _ = ctx.run_logic(&raw, |ctx| app.tick(Some(ctx)));
     assert!(!app.release_window());
+}
+
+#[test]
+fn live_rank_refresh_replaces_today_and_clears_old_scope() {
+    let mut app = offline_app();
+    let today = Local::now().date_naive();
+    let yesterday = today.pred_opt().unwrap();
+    let data = FrameData {
+        rows: vec![Row {
+            scope: 1,
+            app: "Browser".into(),
+            host: "host.example.org".into(),
+            flow: Flow { down: 99, up: 1 },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    app.db
+        .record(&data, yesterday, now() - 86400, &app.cfg, true)
+        .unwrap();
+    app.nav(2);
+    app.period = 3;
+    app.refresh().unwrap();
+    assert_eq!(app.report[0].1.total(), 100);
+    app.db.record(&data, today, now(), &app.cfg, true).unwrap();
+    app.dirty = false;
+    for tick in [5, 10] {
+        app.tick = tick;
+        app.refresh().unwrap();
+        assert_eq!(app.report[0].1.total(), 200);
+    }
+    app.scope = 2;
+    app.dirty = true;
+    app.refresh().unwrap();
+    assert!(app.report.is_empty() && app.past.is_empty());
+    app.nav(3);
+    app.scope = 1;
+    app.period = 3;
+    app.refresh().unwrap();
+    assert_eq!(app.report[0].0, "example.org");
+    assert_eq!(app.report[0].1.total(), 200);
+    app.release_window();
+    assert!(app.past.is_empty());
 }

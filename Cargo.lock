@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "clashflux"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -299,6 +299,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "memmap2",
  "psl",
  "rusqlite",
  "serde",

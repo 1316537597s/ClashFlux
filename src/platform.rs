@@ -301,3 +301,34 @@ pub fn protect(input: &[u8], _: bool) -> anyhow::Result<Vec<u8>> {
     );
     Ok(vec![])
 }
+
+/// Share system font pages with the OS instead of copying entire CJK font
+/// collections to the process heap on every window open.
+pub fn font_blob(path: &str) -> Option<eframe::egui::epaint::text::Blob> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        struct FontFile {
+            bytes: memmap2::Mmap,
+            _file: std::fs::File,
+        }
+        impl AsRef<[u8]> for FontFile {
+            fn as_ref(&self) -> &[u8] {
+                &self.bytes
+            }
+        }
+        // FILE_SHARE_READ | FILE_SHARE_DELETE. Deny concurrent writes while
+        // allowing Windows to replace the file without mutating our mapping.
+        if let Ok(file) = std::fs::File::options()
+            .read(true)
+            .share_mode(1 | 4)
+            .open(path)
+        {
+            // SAFETY: keep the write-denying handle for the mapping's lifetime.
+            if let Ok(bytes) = unsafe { memmap2::Mmap::map(&file) } {
+                return Some(std::sync::Arc::new(FontFile { bytes, _file: file }));
+            }
+        }
+    }
+    Some(std::sync::Arc::new(std::fs::read(path).ok()?))
+}

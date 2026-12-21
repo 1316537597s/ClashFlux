@@ -2,8 +2,15 @@ use crate::model::*;
 use anyhow::Result;
 use chrono::{Duration, NaiveDate};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 pub type Ranking = Vec<(String, Flow)>;
+pub type Totals = HashMap<String, Flow>;
+
+pub fn ranked(totals: Totals) -> Ranking {
+    let mut rows: Ranking = totals.into_iter().collect();
+    rows.sort_unstable_by(|a, b| b.1.total().cmp(&a.1.total()).then_with(|| a.0.cmp(&b.0)));
+    rows
+}
 pub struct Db(pub Connection);
 
 pub fn cutoff(date: NaiveDate, n: i32) -> String {
@@ -168,40 +175,71 @@ impl Db {
         to: NaiveDate,
         relation: &str,
     ) -> Result<Ranking> {
-        let (field, filter) = match (kind, relation.is_empty()) {
-            (0, _) => ("day", ""),
-            (_, true) => ("name", ""),
-            (1, false) => ("other", "AND name=?5"),
-            _ => ("name", "AND other=?5"),
-        };
-        let sql = format!(
-            "SELECT {field},sum(down),sum(up) FROM usage WHERE kind=?1 AND scope=?2 AND day BETWEEN ?3 AND ?4 {filter} GROUP BY {field} ORDER BY {}",
-            if kind == 0 {
-                "day DESC"
-            } else {
-                "sum(down)+sum(up) DESC,name"
-            }
-        );
-        let mut st = self.0.prepare_cached(&sql)?;
-        let mut p = vec![
-            kind.to_string(),
-            scope.to_string(),
-            from.to_string(),
-            to.to_string(),
-        ];
-        if !relation.is_empty() {
-            p[0] = "6".to_owned();
-            p.push(relation.into());
+        if kind == 0 {
+            // Exactly one summary per scope and date. The primary key already
+            // provides the order; grouping and sorting again cost a temp table.
+            let mut st = self.0.prepare_cached(
+                "SELECT day,down,up FROM usage
+                WHERE kind=0 AND scope=?1 AND day BETWEEN ?2 AND ?3 ORDER BY day DESC",
+            )?;
+            let rows = st.query_map(
+                params![scope as i32, from.to_string(), to.to_string()],
+                |r| Ok((r.get(0)?, read_flow(r)?)),
+            )?;
+            return Ok(rows.collect::<rusqlite::Result<_>>()?);
         }
-        let rows = st.query_map(rusqlite::params_from_iter(&p), |r| {
-            Ok((r.get(0)?, read_flow(r)?))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        Ok(ranked(self.totals(scope, kind, from, to, relation)?))
+    }
+    pub fn totals(
+        &self,
+        scope: usize,
+        kind: usize,
+        from: NaiveDate,
+        to: NaiveDate,
+        relation: &str,
+    ) -> Result<Totals> {
+        // Stream the date range in key order and keep one accumulator per
+        // distinct name instead of sorting every matching daily record.
+        let sql = match (kind, relation.is_empty()) {
+            (_, true) => {
+                "SELECT name,down,up FROM usage WHERE kind=?1 AND scope=?2 AND day BETWEEN ?3 AND ?4"
+            }
+            (1, false) => {
+                "SELECT other,down,up FROM usage WHERE kind=?1 AND scope=?2 AND day BETWEEN ?3 AND ?4 AND name=?5"
+            }
+            _ => {
+                "SELECT name,down,up FROM usage WHERE kind=?1 AND scope=?2 AND day BETWEEN ?3 AND ?4 AND other=?5"
+            }
+        };
+        let mut st = self.0.prepare_cached(sql)?;
+        let k = if relation.is_empty() { kind as i32 } else { 6 };
+        let mut rows = if relation.is_empty() {
+            st.query(params![k, scope as i32, from.to_string(), to.to_string()])?
+        } else {
+            st.query(params![
+                k,
+                scope as i32,
+                from.to_string(),
+                to.to_string(),
+                relation
+            ])?
+        };
+        let mut totals = Totals::new();
+        while let Some(row) = rows.next()? {
+            let key = row.get_ref(0)?.as_str()?;
+            let f = read_flow(row)?;
+            if let Some(value) = totals.get_mut(key) {
+                *value += f;
+            } else {
+                totals.insert(key.to_owned(), f);
+            }
+        }
+        Ok(totals)
     }
     pub fn history(&self, scope: usize, from: NaiveDate, to: NaiveDate) -> Result<Vec<Row>> {
         let mut st = self.0.prepare_cached(
             "SELECT app,down,up,host,node,ip,port,net,rule,started,seen,day || '/' || id
-            FROM history WHERE scope=?1 AND day BETWEEN ?2 AND ?3 ORDER BY seen DESC,id LIMIT 1000",
+            FROM history WHERE scope=?1 AND day BETWEEN ?2 AND ?3 ORDER BY day DESC,seen DESC,id LIMIT 1000",
         )?;
         Ok(st
             .query_map(

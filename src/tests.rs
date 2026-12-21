@@ -277,3 +277,125 @@ fn batch_keeps_days_scopes_and_minutes_separate() {
         60
     );
 }
+
+#[test]
+fn ranks_group_by_name_and_sort_ties_across_days() {
+    let mut db = memory();
+    let d = day();
+    let mut data = example();
+    for r in &mut data.rows {
+        r.app = "Beta".into();
+        r.scope = 1;
+        r.flow = Flow { down: 32, up: 16 };
+    }
+    data.rows[1].app = "Alpha".into();
+    let cfg = Config::default();
+    db.record(&data, d, 1, &cfg, true).unwrap();
+    db.record(&data, d + Duration::days(1), 86401, &cfg, true)
+        .unwrap();
+    let result = db.usage(1, 1, d, d + Duration::days(1), "").unwrap();
+    assert_eq!(
+        result,
+        vec![
+            ("Alpha".into(), Flow { down: 64, up: 32 }),
+            ("Beta".into(), Flow { down: 64, up: 32 })
+        ]
+    );
+    let reverse = db
+        .usage(1, 2, d, d + Duration::days(1), "www.example.co.uk")
+        .unwrap();
+    assert_eq!(result, reverse);
+    assert!(
+        db.usage(2, 1, d, d + Duration::days(1), "")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn newest_thousand_connections_keep_scope_day_and_tie_order() {
+    let mut db = memory();
+    let mut cfg = Config::default();
+    cfg.days[5] = 7;
+    let d = day();
+    let data = FrameData {
+        rows: (0..1050)
+            .map(|i| Row {
+                id: format!("{i:04}"),
+                scope: 1,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    db.record(&data, d, 180, &cfg, true).unwrap();
+    let next = d + Duration::days(1);
+    db.record(&example(), next, 86420, &cfg, true).unwrap();
+    let results = db.history(1, d, next).unwrap();
+    assert_eq!(results.len(), 1000);
+    assert_eq!(results[0].seen, 86420);
+    assert!(results[1].id.ends_with("/0000"));
+    assert!(results[999].id.ends_with("/0998"));
+    assert_eq!(db.history(2, d, next).unwrap().len(), 1);
+    assert!(db.history(1, d, d).unwrap().iter().all(|r| r.seen == 180));
+}
+
+#[test]
+#[ignore = "Creates two temporary tables of one million rows each"]
+fn million_rows() {
+    use std::time::Instant;
+    // SQLite's empty filename creates a private temporary database deleted on close.
+    let db = Db::open(Path::new("")).unwrap();
+    db.0.execute_batch(
+        "
+      CREATE TEMP TABLE seq(n INTEGER PRIMARY KEY);
+      WITH RECURSIVE ids(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM ids WHERE n<9999)
+      INSERT INTO seq SELECT n FROM ids;
+      BEGIN;
+    ",
+    )
+    .unwrap();
+    let d = day();
+    for i in 0..100 {
+        let date = (d - Duration::days(99 - i)).to_string();
+        let start = i * 86400;
+        db.0.execute("INSERT INTO history SELECT ?1,printf('%08x-%08x-%06d',?2,n,n),n%2+1,'app'||n%20,'s'||n||'.example.org','node','192.0.2.1',443,'tcp','Domain',?2+n,?2+n/10,n,2*n FROM seq",rusqlite::params![date,start]).unwrap();
+        db.0.execute(
+            "INSERT INTO usage SELECT 2,1,?1,printf('site%05d.example.net',n),'',n,2*n FROM seq",
+            [date],
+        )
+        .unwrap();
+    }
+    db.0.execute_batch("COMMIT").unwrap();
+    let from = d - Duration::days(99);
+    let mut times = Vec::new();
+    for _ in 0..3 {
+        let t = Instant::now();
+        let recent = db.history(1, from, d).unwrap();
+        let h = t.elapsed();
+        let t = Instant::now();
+        let rank = db.usage(1, 2, from, d, "").unwrap();
+        let all = t.elapsed();
+        let past = db.totals(1, 2, from, d.pred_opt().unwrap(), "").unwrap();
+        let t = Instant::now();
+        let mut rolling = past.clone();
+        for (k, v) in db.totals(1, 2, d, d, "").unwrap() {
+            *rolling.entry(k).or_default() += v;
+        }
+        let refreshed = ranked(rolling);
+        let live = t.elapsed();
+        assert_eq!(rank, refreshed);
+        assert_eq!(recent.len(), 1000);
+        assert_eq!(
+            recent.iter().map(|r| r.counter.total()).sum::<u64>(),
+            26_997_000
+        );
+        assert_eq!(rank.len(), 10000);
+        assert_eq!(
+            rank.iter().map(|r| r.1.total()).sum::<u64>(),
+            14_998_500_000
+        );
+        times.push((h, all, live));
+    }
+    eprintln!("latest 1000, initial ranking, live ranking: {times:?}");
+}
