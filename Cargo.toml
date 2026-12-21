@@ -1,0 +1,39 @@
+[package]
+name = "clashflux"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "Windows desktop traffic monitor for Clash Verge and Mihomo"
+repository = "https://github.com/1316537597s/ClashFlux"
+
+[[bin]]
+name = "ClashFlux"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "=0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"] }
+chrono = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+rusqlite = { version = "0.44", features = ["bundled"] }
+tokio = { version = "1", features = ["rt","net","time"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+anyhow = "1"
+psl = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = {version = "0.61", features = [
+  "Win32_Foundation","Win32_System_Threading","Win32_System_LibraryLoader","Win32_System_Registry",
+  "Win32_System_Diagnostics_ToolHelp","Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock","Win32_Graphics_Gdi","Win32_UI_Shell","Win32_UI_WindowsAndMessaging",
+  "Win32_UI_HiDpi","Win32_UI_Input_KeyboardAndMouse","Win32_Security","Win32_Security_Cryptography"
+]}
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true

@@ -1,0 +1,6 @@
+/target/
+/data/
+/dist/
+*.pdb
+*.sqlite*
+.env
