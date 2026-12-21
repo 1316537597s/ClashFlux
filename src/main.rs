@@ -7,6 +7,7 @@ mod engine;
 mod model;
 mod platform;
 mod store;
+mod ui;
 
 fn run() -> anyhow::Result<()> {
     let dir = std::env::current_exe()?
