@@ -130,7 +130,6 @@ impl App {
     }
 
     pub(super) fn settings(&mut self, ui: &mut Ui, p: Palette) {
-        // Flush pending debounced edits once the timer matures.
         if let Some(due) = self.pending_save_at {
             if Instant::now() >= due {
                 self.flush_debounced_save(Some(ui.ctx()));
@@ -150,7 +149,7 @@ impl App {
             self.flush_debounced_save(Some(ui.ctx()));
         }
 
-        ui.add_space(7.);
+        ui.add_space(6.);
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt(("settings", self.selected_set))
@@ -191,12 +190,12 @@ impl App {
                 "切换浅色、深色或跟随 Windows 系统外观",
                 false,
                 |ui| {
-                    if segment_soft(
+                    if segment_card(
                         ui,
                         p,
                         &mut self.edit.theme,
                         &["跟随系统", "浅色", "深色"],
-                        82.,
+                        80.,
                     ) {
                         save_now = true;
                     }
@@ -322,7 +321,6 @@ impl App {
         let ok = status.is_empty() && tick > 0;
         let accent = if ok { p.green } else { p.warn };
 
-        // Live connection status hero card
         Frame::new()
             .fill(p.panel)
             .corner_radius(12)
@@ -384,7 +382,7 @@ impl App {
                     });
                 });
             });
-        ui.add_space(10.);
+        ui.add_space(8.);
 
         let mut commit_endpoint = false;
         let mut commit_secret = false;
@@ -392,42 +390,45 @@ impl App {
 
         setting_group(ui, p, "本机控制接口", |ui| {
             Frame::new()
-                .inner_margin(Margin::symmetric(0, 14))
+                .inner_margin(Margin::symmetric(0, 13))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 6.;
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("控制接口地址")
-                                .font(font_medium(14.))
-                                .color(p.text),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if !self.endpoint_draft.trim().is_empty()
-                                && secondary_button(ui, p, "恢复自动识别").clicked()
-                            {
-                                self.endpoint_draft.clear();
-                                commit_endpoint = true;
-                            }
-                        });
-                    });
-                    let resp = ui.add(
-                        TextEdit::singleline(&mut self.endpoint_draft)
-                            .font(font_mono(13.5))
-                            .margin(Margin::symmetric(12, 9))
-                            .desired_width(ui.available_width().min(420.))
-                            .hint_text("留空自动识别 Clash Verge / Mihomo，例如 127.0.0.1:9090"),
+                    ui.label(
+                        RichText::new("控制接口地址")
+                            .font(font_medium(14.))
+                            .color(p.text),
                     );
-                    if resp.lost_focus()
-                        || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                    {
-                        commit_endpoint = true;
-                    }
+                    ui.horizontal(|ui| {
+                        let input_w = (ui.available_width() - 120.).clamp(240., 380.);
+                        let resp = ui.add_sized(
+                            vec2(input_w, CONTROL_H),
+                            TextEdit::singleline(&mut self.endpoint_draft)
+                                .font(font_mono(13.))
+                                .margin(Margin::symmetric(10, 6))
+                                .hint_text("留空自动识别 Clash Verge / Mihomo，例如 127.0.0.1:9090"),
+                        );
+                        if resp.lost_focus()
+                            || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                        {
+                            commit_endpoint = true;
+                        }
+                        if !self.endpoint_draft.trim().is_empty()
+                            && secondary_button(ui, p, "恢复自动识别").clicked()
+                        {
+                            self.endpoint_draft.clear();
+                            commit_endpoint = true;
+                        }
+                    });
                     let draft = self.endpoint_draft.trim();
                     if !draft.is_empty()
                         && let Err(e) = crate::clash::address(draft)
                     {
-                        ui.label(RichText::new(e.to_string()).font(font_regular(12.5)).color(p.warn));
+                        ui.label(
+                            RichText::new(e.to_string())
+                                .font(font_regular(12.5))
+                                .color(p.warn),
+                        );
                     } else {
                         ui.label(
                             RichText::new(
@@ -443,30 +444,23 @@ impl App {
 
             let has_endpoint = !self.cfg.endpoint.is_empty();
             Frame::new()
-                .inner_margin(Margin::symmetric(0, 14))
+                .inner_margin(Margin::symmetric(0, 13))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 6.;
                     ui.add_enabled_ui(has_endpoint, |ui| {
+                        ui.label(
+                            RichText::new("控制接口 Secret")
+                                .font(font_medium(14.))
+                                .color(if has_endpoint { p.text } else { p.muted }),
+                        );
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("控制接口 Secret")
-                                    .font(font_medium(14.))
-                                    .color(if has_endpoint { p.text } else { p.muted }),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if danger_button(ui, p, "清除已保存凭据", false).clicked() {
-                                    clear_secret = true;
-                                }
-                            });
-                        });
-                        ui.horizontal(|ui| {
-                            let w = (ui.available_width() - 78.).clamp(200., 350.);
-                            let resp = ui.add(
+                            let w = (ui.available_width() - 210.).clamp(200., 340.);
+                            let resp = ui.add_sized(
+                                vec2(w, CONTROL_H),
                                 TextEdit::singleline(&mut self.secret_draft)
-                                    .font(font_mono(13.5))
-                                    .margin(Margin::symmetric(12, 9))
-                                    .desired_width(w)
+                                    .font(font_mono(13.))
+                                    .margin(Margin::symmetric(10, 6))
                                     .password(!self.show_secret)
                                     .hint_text(if has_endpoint {
                                         "输入新 Secret（回车或移开焦点自动保存）"
@@ -487,6 +481,9 @@ impl App {
                             .clicked()
                             {
                                 self.show_secret = !self.show_secret;
+                            }
+                            if danger_button(ui, p, "清除凭据", false).clicked() {
+                                clear_secret = true;
                             }
                         });
                     });
@@ -536,18 +533,26 @@ impl App {
 
         let mut save_now = false;
         let mut save_debounced = false;
+        let mut switch_to_float = false;
+
         let (title, desc, group_title) = if floating {
             (
                 "显示置顶悬浮窗",
-                "按住可自由拖动，双击打开主窗口，右键弹出快捷菜单",
+                "按住可自由拖动并自动记住位置，双击打开主窗口，右键弹出快捷菜单",
                 "桌面悬浮窗",
             )
         } else {
             (
-                "在 Windows 任务栏嵌入网速",
-                "紧邻系统托盘显示，需任务栏保留足够空间；不可用时可改用悬浮窗",
+                "在 Windows 任务栏显示网速",
+                "逐像素透明贴靠于托盘左侧，自动避让全屏应用与任务栏自动隐藏",
                 "任务栏显示",
             )
+        };
+
+        let shell_problem = if !floating {
+            self.shell_error.clone()
+        } else {
+            String::new()
         };
 
         setting_group(ui, p, group_title, |ui| {
@@ -560,7 +565,47 @@ impl App {
                 if toggle_switch(ui, p, enabled).changed() {
                     save_now = true;
                 }
+                if !floating && *enabled && shell_problem.is_empty() {
+                    ui.add_space(6.);
+                    pill_badge(
+                        ui,
+                        p.green.gamma_multiply(if p.dark { 0.18 } else { 0.11 }),
+                        p.green,
+                        "已贴靠任务栏",
+                    );
+                }
             });
+
+            if !floating && self.edit.taskbar && !shell_problem.is_empty() {
+                row_divider(ui, p);
+                Frame::new()
+                    .inner_margin(Margin::symmetric(0, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        Frame::new()
+                            .fill(p.warn.gamma_multiply(if p.dark { 0.15 } else { 0.09 }))
+                            .stroke(Stroke::new(1., p.warn.gamma_multiply(0.32)))
+                            .corner_radius(9)
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&shell_problem)
+                                            .font(font_regular(13.))
+                                            .color(p.text),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if !self.edit.floating
+                                            && secondary_button(ui, p, "改用悬浮窗").clicked()
+                                        {
+                                            switch_to_float = true;
+                                        }
+                                    });
+                                });
+                            });
+                    });
+            }
 
             row_divider(ui, p);
             Frame::new()
@@ -621,7 +666,7 @@ impl App {
                 "自动按流量大小在 B/s、KB/s、MB/s 之间切换",
                 false,
                 |ui| {
-                    if segment_soft(ui, p, &mut w.unit, &["自动", "KB/s", "MB/s"], 68.) {
+                    if segment_card(ui, p, &mut w.unit, &["自动", "KB/s", "MB/s"], 68.) {
                         save_now = true;
                     }
                 },
@@ -631,10 +676,27 @@ impl App {
                 ui,
                 p,
                 "字体与字号",
-                "选择常用 Windows 字体并调整显示字号",
+                "选择常用 Windows 字体并微调显示字号",
                 true,
                 |ui| {
-                    let size_resp = ui.add(
+                    // Compact [-] [14 px] [+] stepper
+                    if ui
+                        .add_enabled(
+                            w.size < 22,
+                            Button::new(RichText::new("+").font(font_semibold(14.)))
+                                .fill(p.panel)
+                                .stroke(Stroke::new(1., p.edge))
+                                .corner_radius(7)
+                                .min_size(vec2(28., CONTROL_H)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        w.size = (w.size + 1).min(22);
+                        save_now = true;
+                    }
+                    let size_resp = ui.add_sized(
+                        vec2(58., CONTROL_H),
                         DragValue::new(&mut w.size)
                             .range(10..=22)
                             .speed(0.15)
@@ -645,12 +707,27 @@ impl App {
                     } else if size_resp.changed() {
                         save_debounced = true;
                     }
+                    if ui
+                        .add_enabled(
+                            w.size > 10,
+                            Button::new(RichText::new("−").font(font_semibold(14.)))
+                                .fill(p.panel)
+                                .stroke(Stroke::new(1., p.edge))
+                                .corner_radius(7)
+                                .min_size(vec2(28., CONTROL_H)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        w.size = w.size.saturating_sub(1).max(10);
+                        save_now = true;
+                    }
 
-                    ui.add_space(6.);
+                    ui.add_space(8.);
                     let prev_font = w.font.clone();
                     ComboBox::from_id_salt(("widget_font", floating))
                         .selected_text(&w.font)
-                        .width(168.)
+                        .width(164.)
                         .show_ui(ui, |ui| {
                             for preset in FONT_PRESETS {
                                 ui.selectable_value(&mut w.font, preset.to_owned(), preset);
@@ -665,8 +742,8 @@ impl App {
             setting_row(
                 ui,
                 p,
-                "下载与上传配色",
-                "自定义任务栏和悬浮窗中的上下行文字及迷你曲线颜色",
+                "下载与上传强调色",
+                "用于方向箭头与悬浮窗迷你趋势曲线",
                 true,
                 |ui| {
                     let default_colors = crate::model::Widget::default().colors;
@@ -675,23 +752,25 @@ impl App {
                         w.colors = default_colors;
                         save_now = true;
                     }
-                    ui.add_space(4.);
-                    if ui.color_edit_button_srgb(&mut w.colors[1]).changed() {
+                    if color_swatch(ui, &mut w.colors[1]).changed() {
                         save_debounced = true;
                     }
-                    ui.add_space(2.);
                     ui.label(RichText::new("上传").font(font_regular(13.)).color(p.sub));
-                    ui.add_space(10.);
-                    if ui.color_edit_button_srgb(&mut w.colors[0]).changed() {
+                    ui.add_space(12.);
+                    if color_swatch(ui, &mut w.colors[0]).changed() {
                         save_debounced = true;
                     }
-                    ui.add_space(2.);
                     ui.label(RichText::new("下载").font(font_regular(13.)).color(p.sub));
                 },
             );
         });
 
-        if save_now {
+        if switch_to_float {
+            self.edit.floating = true;
+            let next = self.edit.clone();
+            self.apply_config(Some(ui.ctx()), next, None, "已开启桌面悬浮窗");
+            self.selected_set = 3;
+        } else if save_now {
             let next = self.edit.clone();
             self.apply_config(Some(ui.ctx()), next, None, "已自动保存");
         } else if save_debounced {
@@ -707,7 +786,7 @@ impl App {
                 p.warn,
                 "当前已停止保存每日流量或应用汇总，对应的累计用量提醒将不会触发。",
             );
-            ui.add_space(8.);
+            ui.add_space(6.);
         }
 
         let mut save_now = false;
@@ -744,7 +823,8 @@ impl App {
                     }
                     ui.add_space(10.);
                     ui.add_enabled_ui(self.edit.alerts[i], |ui| {
-                        let resp = ui.add(
+                        let resp = ui.add_sized(
+                            vec2(82., CONTROL_H),
                             DragValue::new(&mut self.edit.limits[i])
                                 .range(0.01..=max)
                                 .speed(0.1)
@@ -786,7 +866,8 @@ impl App {
                     }
                     ui.add_space(10.);
                     ui.add_enabled_ui(self.edit.alerts[i], |ui| {
-                        let resp = ui.add(
+                        let resp = ui.add_sized(
+                            vec2(82., CONTROL_H),
                             DragValue::new(&mut self.edit.limits[i])
                                 .range(if i == 4 { 1.0..=max } else { 0.01..=max })
                                 .speed(if i == 4 { 0.2 } else { 0.1 })
@@ -837,9 +918,8 @@ impl App {
         let total_rows: u64 = self.counts.iter().sum();
         let mut next_retention: Option<[i32; 6]> = None;
 
-        // Storage summary hero card
         card(p)
-            .inner_margin(Margin::symmetric(18, 16))
+            .inner_margin(Margin::symmetric(18, 15))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -858,11 +938,7 @@ impl App {
                                 &format!("共 {total_rows} 条记录"),
                             );
                         });
-                        ui.label(
-                            RichText::new(bytes(size))
-                                .font(font_bold(24.))
-                                .color(p.text),
-                        );
+                        metric_inline(ui, &bytes(size), 24., p);
                         ui.add(
                             Label::new(
                                 RichText::new(self.path.display().to_string())
@@ -883,10 +959,13 @@ impl App {
                                         .font(font_medium(13.))
                                         .color(if is_default { p.muted } else { p.text }),
                                 )
-                                .fill(p.panel)
-                                .stroke(Stroke::new(1., p.edge))
+                                .fill(if is_default { p.surface_alt } else { p.panel })
+                                .stroke(Stroke::new(
+                                    1.,
+                                    if is_default { p.edge_subtle } else { p.edge },
+                                ))
                                 .corner_radius(8)
-                                .min_size(vec2(0., 32.)),
+                                .min_size(vec2(0., CONTROL_H)),
                             )
                             .clicked()
                         {
@@ -895,7 +974,7 @@ impl App {
                     });
                 });
             });
-        ui.add_space(10.);
+        ui.add_space(8.);
 
         let descs = [
             "用于今日、本周、本月与历史累计",
@@ -914,27 +993,15 @@ impl App {
                     || (current_v > 0 && !RETENTION_PRESETS.contains(&current_v));
                 ui.push_id(i, |ui| {
                     setting_row(ui, p, name, descs[i], i > 0, |ui| {
-                        if danger_button(ui, p, "清理", false).clicked() {
-                            self.confirm = Some(i);
-                        }
+                        // Disable clear button when record count is 0 to reduce visual red noise.
+                        ui.add_enabled_ui(count > 0, |ui| {
+                            if danger_button(ui, p, "清理", false).clicked() {
+                                self.confirm = Some(i);
+                            }
+                        });
                         ui.add_space(6.);
 
-                        if is_custom {
-                            let drag = ui.add(
-                                DragValue::new(&mut self.custom_days[i])
-                                    .range(1..=36500)
-                                    .speed(0.5)
-                                    .suffix(" 天"),
-                            );
-                            if (drag.drag_stopped() || drag.lost_focus())
-                                && self.custom_days[i] != current_v
-                            {
-                                let mut days = self.cfg.days;
-                                days[i] = self.custom_days[i];
-                                next_retention = Some(days);
-                            }
-                        }
-
+                        // Keep ComboBox column strictly aligned across all 6 rows; custom input sits to its left.
                         let mut selected = current_v;
                         let label = |n: i32| match n {
                             -1 => "永久保留".into(),
@@ -948,7 +1015,7 @@ impl App {
                         };
                         ComboBox::from_id_salt("keep")
                             .selected_text(combo_text)
-                            .width(108.)
+                            .width(106.)
                             .show_ui(ui, |ui| {
                                 for n in RETENTION_PRESETS {
                                     if ui.selectable_value(&mut selected, n, label(n)).clicked() {
@@ -971,8 +1038,26 @@ impl App {
                             next_retention = Some(days);
                         }
 
+                        if is_custom {
+                            ui.add_space(6.);
+                            let drag = ui.add_sized(
+                                vec2(68., CONTROL_H),
+                                DragValue::new(&mut self.custom_days[i])
+                                    .range(1..=36500)
+                                    .speed(0.5)
+                                    .suffix(" 天"),
+                            );
+                            if (drag.drag_stopped() || drag.lost_focus())
+                                && self.custom_days[i] != current_v
+                            {
+                                let mut days = self.cfg.days;
+                                days[i] = self.custom_days[i];
+                                next_retention = Some(days);
+                            }
+                        }
+
                         ui.add_space(8.);
-                        pill_badge(ui, p.surface_alt, p.sub, &format!("{count} 条"));
+                        pill_badge_min(ui, p.surface_alt, p.sub, &format!("{count} 条"), 54.);
                     });
                 });
             }
@@ -992,9 +1077,8 @@ impl App {
     }
 
     fn tab_about(&mut self, ui: &mut Ui, p: Palette) {
-        let mut request_quit = false;
+        let mut open_data_dir = false;
 
-        // Brand hero card
         card(p)
             .inner_margin(Margin::symmetric(20, 18))
             .show(ui, |ui| {
@@ -1035,14 +1119,16 @@ impl App {
                             env!("CARGO_PKG_REPOSITORY"),
                         );
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if danger_button(ui, p, "退出监测", false).clicked() {
-                            request_quit = true;
-                        }
-                    });
+                    if cfg!(windows) {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if secondary_button(ui, p, "打开数据目录").clicked() {
+                                open_data_dir = true;
+                            }
+                        });
+                    }
                 });
             });
-        ui.add_space(10.);
+        ui.add_space(8.);
 
         setting_group(ui, p, "统计口径与隐私说明", |ui| {
             let notes = [
@@ -1064,7 +1150,7 @@ impl App {
                     row_divider(ui, p);
                 }
                 Frame::new()
-                    .inner_margin(Margin::symmetric(0, 13))
+                    .inner_margin(Margin::symmetric(0, 12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 3.;
@@ -1077,10 +1163,15 @@ impl App {
             }
         });
 
-        if request_quit {
-            self.quit = true;
-            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        #[cfg(windows)]
+        if open_data_dir
+            && let Some(dir) = self.path.parent()
+            && dir.exists()
+        {
+            let _ = std::process::Command::new("explorer").arg(dir).spawn();
         }
+        #[cfg(not(windows))]
+        let _ = open_data_dir;
     }
 
     fn confirm_cleanup(&mut self, ui: &mut Ui, p: Palette, i: usize) {
@@ -1116,13 +1207,7 @@ impl App {
                         9,
                         p.danger.gamma_multiply(if p.dark { 0.18 } else { 0.11 }),
                     );
-                    ui.painter().text(
-                        icon_r.center(),
-                        Align2::CENTER_CENTER,
-                        "!",
-                        font_bold(17.),
-                        p.danger,
-                    );
+                    warning_triangle(ui.painter(), icon_r.center(), 8.5, p.danger);
                     ui.label(rich_bold("确认清理本地记录", 17.5));
                 });
 
@@ -1176,10 +1261,34 @@ impl App {
 
                 ui.add_space(2.);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if danger_button(ui, p, "确认清理", true).clicked() {
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("确认清理")
+                                    .font(font_medium(13.))
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(p.danger)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(8)
+                            .min_size(vec2(88., CONTROL_H)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         answer = Some(true);
                     }
-                    if secondary_button(ui, p, "取消").clicked() {
+                    if ui
+                        .add(
+                            Button::new(RichText::new("取消").font(font_medium(13.)).color(p.text))
+                                .fill(p.panel)
+                                .stroke(Stroke::new(1., p.edge))
+                                .corner_radius(8)
+                                .min_size(vec2(80., CONTROL_H)),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         answer = Some(false);
                     }
                 });
@@ -1214,7 +1323,7 @@ impl App {
     }
 }
 
-/// Interactive visual preview of the Taskbar / Floating widget inside Settings.
+/// High-fidelity live preview synchronized with the real Win32 layered Taskbar & Floating renderers.
 fn widget_preview(ui: &mut Ui, p: Palette, w: &crate::model::Widget, floating: bool) {
     ui.horizontal(|ui| {
         ui.label(
@@ -1232,33 +1341,47 @@ fn widget_preview(ui: &mut Ui, p: Palette, w: &crate::model::Widget, floating: b
     });
     ui.add_space(6.);
 
-    let fmt_speed = |bytes_s: u64| match w.unit {
-        1 => format!("{:.1} KB/s", bytes_s as f64 / 1024.),
-        2 => format!("{:.2} MB/s", bytes_s as f64 / 1048576.),
-        _ => speed(bytes_s),
+    let fmt_split = |bytes_s: u64| -> (String, String) {
+        let raw = match w.unit {
+            1 => format!("{:.1} KB/s", bytes_s as f64 / 1024.),
+            2 => format!("{:.2} MB/s", bytes_s as f64 / 1048576.),
+            _ => speed(bytes_s),
+        };
+        let (n, u) = raw.split_once(' ').unwrap_or((raw.as_str(), ""));
+        (n.to_owned(), u.to_owned())
     };
-    let mut labels: Vec<(String, Color32)> = Vec::new();
-    let both = w.items[2] || w.items[3];
-    let sample_values = [
-        (if both { "代↓" } else { "↓" }, fmt_speed(8_830_000)),
-        (if both { "代↑" } else { "↑" }, fmt_speed(1_420_000)),
-        ("全↓", fmt_speed(9_650_000)),
-        ("全↑", fmt_speed(1_580_000)),
-        ("日", "3.26 GB".into()),
-        ("月", "68.50 GB".into()),
-        ("余", "31.50 GB".into()),
+
+    let both = (w.items[0] || w.items[1]) && (w.items[2] || w.items[3]);
+    let samples = [
+        (
+            Some(false),
+            if both { "代" } else { "" },
+            fmt_split(8_830_000),
+        ),
+        (
+            Some(true),
+            if both { "代" } else { "" },
+            fmt_split(1_420_000),
+        ),
+        (Some(false), "全", fmt_split(9_650_000)),
+        (Some(true), "全", fmt_split(1_580_000)),
+        (None, "日", ("3.26".into(), "GB".into())),
+        (None, "月", ("68.50".into(), "GB".into())),
+        (None, "余", ("31.50".into(), "GB".into())),
     ];
-    for (i, (prefix, val)) in sample_values.into_iter().enumerate() {
+    let mut rows = Vec::new();
+    for (i, (arrow, tag, (num, unit))) in samples.into_iter().enumerate() {
         if w.items[i] {
             let [r, g, b] = w.colors[i % 2];
-            labels.push((format!("{prefix} {val}"), rgb(r, g, b)));
+            rows.push((arrow, tag, num, unit, rgb(r, g, b)));
         }
     }
+    let has_spark = w.items[0..4].iter().any(|v| *v);
 
     let preview_h = if floating {
-        (labels.len().max(2) as f32 * 21. + 18.).clamp(62., 126.)
+        (rows.len().max(2) as f32 * 22. + 22.).clamp(68., 138.)
     } else {
-        50.
+        52.
     };
     let (canvas, _) = ui.allocate_exact_size(vec2(ui.available_width(), preview_h), Sense::hover());
     let painter = ui.painter();
@@ -1274,58 +1397,177 @@ fn widget_preview(ui: &mut Ui, p: Palette, w: &crate::model::Widget, floating: b
         StrokeKind::Inside,
     );
 
-    let font_size = (w.size as f32).clamp(11., 16.);
+    let font_size = (w.size as f32).clamp(11., 15.5);
+    let paint_preview_row = |painter: &Painter,
+                             x0: f32,
+                             cy: f32,
+                             arrow: Option<bool>,
+                             tag: &str,
+                             num: &str,
+                             unit: &str,
+                             accent: Color32,
+                             num_c: Color32,
+                             unit_c: Color32,
+                             sz: f32| {
+        let mut x = x0;
+        if !tag.is_empty() {
+            let tr = left(painter, pos2(x, cy), tag, font_medium(sz * 0.78), unit_c);
+            x = tr.right() + 2.;
+        }
+        if let Some(up) = arrow {
+            let st = Stroke::new(1.5, accent);
+            let ac = pos2(x + 4.5, cy);
+            if up {
+                painter.line_segment([ac + vec2(0., 4.2), ac + vec2(0., -4.2)], st);
+                painter.add(Shape::line(
+                    vec![
+                        ac + vec2(-3., -1.2),
+                        ac + vec2(0., -4.2),
+                        ac + vec2(3., -1.2),
+                    ],
+                    st,
+                ));
+            } else {
+                painter.line_segment([ac + vec2(0., -4.2), ac + vec2(0., 4.2)], st);
+                painter.add(Shape::line(
+                    vec![ac + vec2(-3., 1.2), ac + vec2(0., 4.2), ac + vec2(3., 1.2)],
+                    st,
+                ));
+            }
+            x += 12.;
+        } else {
+            painter.circle_filled(pos2(x + 3.5, cy), 2.5, accent);
+            x += 10.;
+        }
+        let nr = left(painter, pos2(x, cy), num, font_semibold(sz), num_c);
+        if !unit.is_empty() {
+            left(
+                painter,
+                pos2(nr.right() + 3.5, cy + 1.2),
+                unit,
+                font_medium(sz * 0.76),
+                unit_c,
+            );
+        }
+    };
+
     if floating {
-        let pill_w = 248.0_f32.min(canvas.width() - 24.);
-        let pill_h = (canvas.height() - 16.).max(48.);
+        let light_pill = !p.dark;
+        let pill_w = if has_spark { 244.0_f32 } else { 142.0_f32 }.min(canvas.width() - 24.);
+        let pill_h = (canvas.height() - 16.).max(52.);
         let pill = Rect::from_center_size(canvas.center(), vec2(pill_w, pill_h));
+        painter.add(
+            Shadow {
+                offset: [0, 3],
+                blur: 10,
+                spread: 0,
+                color: Color32::from_black_alpha(if light_pill { 26 } else { 85 }),
+            }
+            .as_shape(pill, CornerRadius::same(12)),
+        );
         painter.rect(
             pill,
             12,
-            rgb(24, 30, 44),
-            Stroke::new(1., rgb(58, 72, 98)),
+            if light_pill {
+                Color32::from_rgba_unmultiplied(252, 253, 255, 245)
+            } else {
+                rgb(23, 30, 44)
+            },
+            Stroke::new(
+                1.,
+                if light_pill {
+                    Color32::from_rgba_unmultiplied(15, 23, 42, 34)
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+                },
+            ),
             StrokeKind::Inside,
         );
-        let rows = labels.len().max(1);
-        let row_h = (pill.height() - 12.) / rows as f32;
-        for (idx, (text, color)) in labels.iter().enumerate() {
-            left(
+        let num_c = if light_pill {
+            rgb(16, 24, 43)
+        } else {
+            rgb(244, 247, 254)
+        };
+        let unit_c = if light_pill {
+            rgb(92, 107, 136)
+        } else {
+            rgb(152, 167, 194)
+        };
+        let count = rows.len().max(1);
+        let row_h = (pill.height() - 14.) / count as f32;
+        for (idx, (arrow, tag, num, unit, accent)) in rows.iter().enumerate() {
+            paint_preview_row(
                 painter,
-                pos2(
-                    pill.left() + 14.,
-                    pill.top() + 6. + (idx as f32 + 0.5) * row_h,
-                ),
-                text,
-                font_semibold(font_size * 0.92),
-                *color,
+                pill.left() + 14.,
+                pill.top() + 7. + (idx as f32 + 0.5) * row_h,
+                *arrow,
+                tag,
+                num,
+                unit,
+                *accent,
+                num_c,
+                unit_c,
+                font_size * 0.92,
             );
         }
-        // Mini sparkline on the right half of floating preview
-        let chart = Rect::from_min_max(
-            pos2(pill.right() - 88., pill.top() + 10.),
-            pos2(pill.right() - 12., pill.bottom() - 10.),
-        );
-        let [dr, dg, db] = w.colors[0];
-        let [ur, ug, ub] = w.colors[1];
-        let down_pts = [0.22, 0.35, 0.28, 0.58, 0.78, 0.62, 0.85, 0.72, 0.65, 0.80];
-        let up_pts = [0.12, 0.18, 0.14, 0.22, 0.26, 0.20, 0.28, 0.22, 0.19, 0.24];
-        for (pts, col) in [(down_pts, rgb(dr, dg, db)), (up_pts, rgb(ur, ug, ub))] {
-            let poly: Vec<Pos2> = pts
-                .iter()
-                .enumerate()
-                .map(|(k, v)| {
-                    pos2(
-                        chart.left() + k as f32 / (pts.len() - 1) as f32 * chart.width(),
-                        chart.bottom() - v * chart.height(),
-                    )
-                })
-                .collect();
-            painter.add(Shape::line(poly, Stroke::new(1.8, col)));
+
+        if has_spark {
+            let sep_x = pill.right() - 96.;
+            painter.vline(
+                sep_x,
+                (pill.top() + 9.)..=(pill.bottom() - 9.),
+                Stroke::new(
+                    1.,
+                    if light_pill {
+                        Color32::from_rgba_unmultiplied(15, 23, 42, 22)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+                    },
+                ),
+            );
+            let chart = Rect::from_min_max(
+                pos2(sep_x + 10., pill.top() + 10.),
+                pos2(pill.right() - 12., pill.bottom() - 10.),
+            );
+            let [dr, dg, db] = w.colors[0];
+            let [ur, ug, ub] = w.colors[1];
+            let down_pts = [0.22, 0.36, 0.28, 0.58, 0.78, 0.62, 0.86, 0.72, 0.66, 0.80];
+            let up_pts = [0.12, 0.18, 0.14, 0.22, 0.26, 0.20, 0.28, 0.22, 0.19, 0.24];
+            for (pts, col, top_a) in [
+                (down_pts, rgb(dr, dg, db), 0.26),
+                (up_pts, rgb(ur, ug, ub), 0.18),
+            ] {
+                let poly: Vec<Pos2> = pts
+                    .iter()
+                    .enumerate()
+                    .map(|(k, v)| {
+                        pos2(
+                            chart.left() + k as f32 / (pts.len() - 1) as f32 * chart.width(),
+                            chart.bottom() - v * chart.height(),
+                        )
+                    })
+                    .collect();
+                let mut mesh = Mesh::default();
+                for (k, &pt) in poly.iter().enumerate() {
+                    let v0 = mesh.vertices.len() as u32;
+                    mesh.colored_vertex(pt, col.gamma_multiply(top_a));
+                    mesh.colored_vertex(pos2(pt.x, chart.bottom()), col.gamma_multiply(0.01));
+                    if k > 0 {
+                        mesh.add_triangle(v0 - 2, v0 - 1, v0);
+                        mesh.add_triangle(v0 - 1, v0 + 1, v0);
+                    }
+                }
+                painter.add(Shape::mesh(mesh));
+                painter.add(Shape::line(poly.clone(), Stroke::new(1.7, col)));
+                if let Some(&tip) = poly.last() {
+                    painter.circle_filled(tip, 4., col.gamma_multiply(0.24));
+                    painter.circle_filled(tip, 2.2, col);
+                }
+            }
         }
     } else {
-        // Miniature Windows 11 taskbar strip preview
         let bar_r = Rect::from_min_max(
-            pos2(canvas.left() + 10., canvas.bottom() - 40.),
+            pos2(canvas.left() + 10., canvas.bottom() - 42.),
             pos2(canvas.right() - 10., canvas.bottom() - 6.),
         );
         painter.rect(
@@ -1335,22 +1577,27 @@ fn widget_preview(ui: &mut Ui, p: Palette, w: &crate::model::Widget, floating: b
             Stroke::new(1., rgb(50, 62, 84)),
             StrokeKind::Inside,
         );
-        // Subtle centered Windows 11 taskbar icon placeholders
-        let mid_x = bar_r.center().x - 30.;
-        for (k, c) in [
-            (0, rgb(66, 152, 255)),
-            (1, rgb(92, 108, 138)),
-            (2, rgb(228, 180, 66)),
-            (3, rgb(76, 194, 162)),
-        ] {
-            let ic = pos2(mid_x + k as f32 * 22., bar_r.center().y);
-            painter.rect_filled(
-                Rect::from_center_size(ic, Vec2::splat(13.)),
-                3.5,
-                c.gamma_multiply(0.85),
-            );
+        let cols = rows.len().div_ceil(2).max(1);
+        let col_w = 104.0_f32;
+        let start_x = (bar_r.right() - 64. - cols as f32 * col_w).max(bar_r.left() + 14.);
+        // Only draw center taskbar app dots when they won't overlap multi-column metrics.
+        let icons_right = bar_r.center().x + 48.;
+        if icons_right < start_x - 16. {
+            let mid_x = bar_r.center().x - 30.;
+            for (k, c) in [
+                (0, rgb(66, 152, 255)),
+                (1, rgb(92, 108, 138)),
+                (2, rgb(228, 180, 66)),
+                (3, rgb(76, 194, 162)),
+            ] {
+                let ic = pos2(mid_x + k as f32 * 22., bar_r.center().y);
+                painter.rect_filled(
+                    Rect::from_center_size(ic, Vec2::splat(13.)),
+                    3.5,
+                    c.gamma_multiply(0.85),
+                );
+            }
         }
-        // Subtle tray clock on far right
         right_font(
             painter,
             pos2(bar_r.right() - 14., bar_r.center().y),
@@ -1358,20 +1605,23 @@ fn widget_preview(ui: &mut Ui, p: Palette, w: &crate::model::Widget, floating: b
             font_regular(11.5),
             rgb(196, 206, 224),
         );
-        let cols = labels.len().div_ceil(2).max(1);
-        let col_w = 104.0_f32;
-        let start_x = (bar_r.right() - 62. - cols as f32 * col_w).max(bar_r.left() + 14.);
-        for (idx, (text, color)) in labels.iter().enumerate() {
+        for (idx, (arrow, tag, num, unit, accent)) in rows.iter().enumerate() {
             let col = idx / 2;
             let row = idx % 2;
             let x = start_x + col as f32 * col_w;
-            let y = bar_r.top() + if row == 0 { 10. } else { 24. };
-            left(
+            let y = bar_r.top() + if row == 0 { 10.5 } else { 25.5 };
+            paint_preview_row(
                 painter,
-                pos2(x, y),
-                text,
-                font_semibold(font_size * 0.88),
-                *color,
+                x,
+                y,
+                *arrow,
+                tag,
+                num,
+                unit,
+                *accent,
+                rgb(248, 250, 252),
+                rgb(186, 198, 218),
+                font_size * 0.88,
             );
         }
     }

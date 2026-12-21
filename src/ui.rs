@@ -4,6 +4,10 @@ pub const BLUE: Color32 = Color32::from_rgb(45, 96, 240);
 pub const WARN: Color32 = Color32::from_rgb(217, 119, 6);
 pub const DANGER: Color32 = Color32::from_rgb(220, 53, 69);
 
+pub const CONTROL_H: f32 = 32.0;
+pub const BADGE_H: f32 = 22.0;
+pub const HEADER_H: f32 = 34.0;
+
 pub const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
@@ -40,11 +44,11 @@ impl Palette {
                 hover: rgb(34, 44, 64),
                 selected: rgb(37, 58, 104),
                 text: rgb(241, 245, 253),
-                sub: rgb(156, 171, 198),
-                muted: rgb(108, 123, 152),
-                edge: rgb(46, 57, 78),
+                sub: rgb(164, 178, 204),
+                muted: rgb(112, 128, 156),
+                edge: rgb(48, 59, 81),
                 edge_subtle: rgb(35, 44, 62),
-                blue: rgb(96, 152, 255),
+                blue: rgb(104, 158, 255),
                 green: rgb(52, 214, 174),
                 warn: rgb(245, 166, 35),
                 danger: rgb(248, 113, 113),
@@ -150,8 +154,6 @@ pub fn fonts(ctx: &Context) {
     let mut defs = FontDefinitions::default();
     let root = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
 
-    // 1. Latin + digits: prefer Windows 11 Segoe UI Variable (single blob, 4 weights),
-    // fallback to Windows 10/11 static Segoe UI family.
     let mut latin_weights: [Option<String>; 4] = [None, None, None, None];
     if let Some(blob) = read_font_blob(&root, "SegUIVar.ttf") {
         let specs = [
@@ -213,8 +215,6 @@ pub fn fonts(ctx: &Context) {
         }
     }
 
-    // 2. Chinese (CJK): prefer NotoSansSC variable font when installed (clean continuous weights
-    // from one shared blob), fallback to Microsoft YaHei UI (msyh.ttc / msyhbd.ttc) or Linux CJK.
     let mut cjk_weights: [Option<String>; 4] = [None, None, None, None];
     if let Some(blob) = read_font_blob(&root, "NotoSansSC-VF.ttf") {
         let specs = [
@@ -233,7 +233,6 @@ pub fn fonts(ctx: &Context) {
             cjk_weights[i] = Some(name.into());
         }
     } else if let Some(reg_blob) = read_font_blob(&root, "msyh.ttc") {
-        // Face index 1 in msyh.ttc is Microsoft YaHei UI (tighter, modern UI metrics).
         defs.font_data.insert(
             "ui_cjk_400".into(),
             FontData::from_blob(reg_blob, 1)
@@ -275,7 +274,6 @@ pub fn fonts(ctx: &Context) {
         ];
     }
 
-    // 3. Monospace: Cascadia Mono / Consolas + CJK fallback.
     let mono_blob =
         read_font_blob(&root, "CascadiaMono.ttf").or_else(|| read_font_blob(&root, "consola.ttf"));
     if let Some(blob) = mono_blob {
@@ -404,8 +402,8 @@ pub fn fonts(ctx: &Context) {
             w.open.expansion = 0.;
 
             s.spacing.item_spacing = vec2(10., 10.);
-            s.spacing.button_padding = vec2(14., 7.);
-            s.spacing.interact_size.y = 32.;
+            s.spacing.button_padding = vec2(12., 6.);
+            s.spacing.interact_size.y = CONTROL_H;
             s.spacing.combo_height = 240.;
             s.spacing.scroll = style::ScrollStyle::floating();
             s.spacing.scroll.bar_width = 6.;
@@ -471,6 +469,14 @@ pub fn ellipsis(p: &Painter, r: Rect, s: &str, id: FontId, color: Color32) {
     );
 }
 
+/// Strip trailing `.exe` visually for cleaner Fluent process display (tooltips keep original).
+pub fn display_app_name(name: &str) -> &str {
+    name.strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(name)
+}
+
 /// Paints a numeric value with a smaller unit sharing a crisp typographic baseline,
 /// returning the combined bounding rect.
 pub fn metric(ui: &Ui, at: Pos2, s: &str, size: f32, p: Palette) -> Rect {
@@ -484,14 +490,42 @@ pub fn metric(ui: &Ui, at: Pos2, s: &str, size: f32, p: Palette) -> Rect {
         let unit_size = (size * 0.52).clamp(11.5, 15.);
         let unit_galley = painter.layout_no_wrap(unit.to_owned(), font_medium(unit_size), p.sub);
         let gap = (size * 0.22).clamp(4.5, 6.5);
-        // Align on typographic baseline (~79% of line box height for Segoe UI).
-        let unit_y = num_pos.y + (bounds.height() - unit_galley.size().y) * 0.79;
+        // Align on typographic baseline (~82% of line box height for Segoe UI).
+        let unit_y = num_pos.y + (bounds.height() - unit_galley.size().y) * 0.82;
         let unit_pos = pos2(bounds.right() + gap, unit_y);
         let unit_rect = Rect::from_min_size(unit_pos, unit_galley.size());
         painter.galley(unit_pos, unit_galley, p.sub);
         bounds = bounds.union(unit_rect);
     }
     bounds
+}
+
+/// Allocates and paints a baseline-aligned metric inline inside normal horizontal/vertical layouts.
+pub fn metric_inline(ui: &mut Ui, s: &str, size: f32, p: Palette) {
+    let (num, unit) = s.split_once(' ').unwrap_or((s, ""));
+    let num_g = ui
+        .painter()
+        .layout_no_wrap(num.to_owned(), font_semibold(size), p.text);
+    let unit_size = (size * 0.58).clamp(11., 14.);
+    let unit_g = if unit.is_empty() {
+        None
+    } else {
+        Some(
+            ui.painter()
+                .layout_no_wrap(unit.to_owned(), font_medium(unit_size), p.sub),
+        )
+    };
+    let gap = if unit_g.is_some() { 4.5 } else { 0. };
+    let total_w = num_g.size().x + gap + unit_g.as_ref().map_or(0., |g| g.size().x);
+    let h = num_g.size().y;
+    let (rect, _) = ui.allocate_exact_size(vec2(total_w, h), Sense::hover());
+    let num_pos = rect.left_top();
+    let num_r_x = num_pos.x + num_g.size().x;
+    ui.painter().galley(num_pos, num_g, p.text);
+    if let Some(ug) = unit_g {
+        let uy = num_pos.y + (h - ug.size().y) * 0.82;
+        ui.painter().galley(pos2(num_r_x + gap, uy), ug, p.sub);
+    }
 }
 
 pub fn card(p: Palette) -> Frame {
@@ -510,6 +544,18 @@ pub fn table_frame(p: Palette) -> Frame {
         .stroke(Stroke::new(1., p.edge))
         .shadow(p.card_shadow())
         .inner_margin(Margin::ZERO)
+}
+
+/// Fixed-height horizontal toolbar row ensuring all controls share one exact centerline.
+pub fn toolbar_row(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), CONTROL_H),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_height(CONTROL_H);
+            content(ui);
+        },
+    );
 }
 
 pub fn empty_state(ui: &mut Ui, p: Palette, title: &str, subtitle: &str) {
@@ -552,9 +598,10 @@ pub fn status_banner(ui: &mut Ui, p: Palette, color: Color32, text: &str) {
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(vec2(8., 8.), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.5, color);
+            ui.horizontal_top(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(8., 16.), Sense::hover());
+                ui.painter()
+                    .circle_filled(pos2(dot.center().x, dot.top() + 8.5), 3.5, color);
                 ui.add(
                     Label::new(RichText::new(text).font(font_regular(13.)).color(p.text)).wrap(),
                 );
@@ -562,22 +609,37 @@ pub fn status_banner(ui: &mut Ui, p: Palette, color: Color32, text: &str) {
         });
 }
 
-pub fn pill_badge(ui: &mut Ui, fill: Color32, text_color: Color32, text: &str) {
-    Frame::new()
-        .fill(fill)
-        .corner_radius(10)
-        .inner_margin(Margin::symmetric(9, 3))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).font(font_medium(12.)).color(text_color));
-        });
+/// Exact-height pill badge (never stretches vertically inside horizontal or RTL rows).
+pub fn pill_badge(ui: &mut Ui, fill: Color32, text_color: Color32, text: &str) -> Response {
+    pill_badge_min(ui, fill, text_color, text, 0.)
 }
 
-/// Primary accent segmented control (used for scope switcher & main mode toggles).
+pub fn pill_badge_min(
+    ui: &mut Ui,
+    fill: Color32,
+    text_color: Color32,
+    text: &str,
+    min_w: f32,
+) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font_medium(12.), text_color);
+    let w = (galley.size().x + 18.).max(min_w);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, BADGE_H), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, BADGE_H * 0.5, fill);
+        ui.painter()
+            .galley(rect.center() - galley.size() * 0.5, galley, text_color);
+    }
+    resp
+}
+
+/// Primary accent segmented control on page canvas (height = CONTROL_H).
 pub fn segment(ui: &mut Ui, p: Palette, selected: &mut usize, labels: &[&str], width: f32) -> bool {
-    segment_inner(ui, p, selected, labels, width, true)
+    segment_inner(ui, p, selected, labels, width, true, false)
 }
 
-/// Subtle elevated segmented control (used inside settings & secondary filters).
+/// Elevated soft segmented control on page canvas (height = CONTROL_H).
 pub fn segment_soft(
     ui: &mut Ui,
     p: Palette,
@@ -585,7 +647,18 @@ pub fn segment_soft(
     labels: &[&str],
     width: f32,
 ) -> bool {
-    segment_inner(ui, p, selected, labels, width, false)
+    segment_inner(ui, p, selected, labels, width, false, false)
+}
+
+/// Recessed soft segmented control inside elevated cards (height = CONTROL_H).
+pub fn segment_card(
+    ui: &mut Ui,
+    p: Palette,
+    selected: &mut usize,
+    labels: &[&str],
+    width: f32,
+) -> bool {
+    segment_inner(ui, p, selected, labels, width, false, true)
 }
 
 fn segment_inner(
@@ -595,22 +668,27 @@ fn segment_inner(
     labels: &[&str],
     width: f32,
     accent: bool,
+    on_card: bool,
 ) -> bool {
     let mut changed = false;
     let total_w = width * labels.len() as f32 + 6.;
-    let (r, container) = ui.allocate_exact_size(vec2(total_w, 34.), Sense::hover());
-    let track_fill = if p.dark {
-        rgb(15, 20, 30)
+    let (r, container) = ui.allocate_exact_size(vec2(total_w, CONTROL_H), Sense::hover());
+    let (track_fill, track_stroke) = if p.dark {
+        if on_card {
+            (rgb(16, 22, 33), p.edge_subtle)
+        } else {
+            (rgb(23, 30, 44), p.edge)
+        }
     } else {
-        p.surface_alt
+        (p.surface_alt, p.edge_subtle)
     };
-    let pill_fill = if p.dark { rgb(43, 55, 79) } else { p.panel };
-    let pill_border = if p.dark { rgb(67, 83, 114) } else { p.edge };
+    let pill_fill = if p.dark { rgb(44, 58, 86) } else { p.panel };
+    let pill_border = if p.dark { rgb(74, 94, 130) } else { p.edge };
     ui.painter().rect(
         r,
-        9,
+        8.5,
         track_fill,
-        Stroke::new(1., p.edge_subtle),
+        Stroke::new(1., track_stroke),
         StrokeKind::Inside,
     );
     let inner = r.shrink(3.);
@@ -630,13 +708,13 @@ fn segment_inner(
         let active = *selected == i;
         if active {
             if accent {
-                ui.painter().rect_filled(slot, 6.5, BLUE);
+                ui.painter().rect_filled(slot, 6., BLUE);
             } else {
                 ui.painter()
-                    .add(p.pill_shadow().as_shape(slot, CornerRadius::same(7)));
+                    .add(p.pill_shadow().as_shape(slot, CornerRadius::same(6)));
                 ui.painter().rect(
                     slot,
-                    6.5,
+                    6.,
                     pill_fill,
                     Stroke::new(1., pill_border),
                     StrokeKind::Inside,
@@ -644,7 +722,7 @@ fn segment_inner(
             }
         } else if resp.hovered() || resp.has_focus() {
             ui.painter()
-                .rect_filled(slot, 6.5, p.hover.gamma_multiply(0.85));
+                .rect_filled(slot, 6., p.hover.gamma_multiply(0.85));
         }
         let color = if active {
             if accent { Color32::WHITE } else { p.text }
@@ -658,9 +736,9 @@ fn segment_inner(
             Align2::CENTER_CENTER,
             *label,
             if active {
-                font_medium(13.5)
+                font_medium(13.)
             } else {
-                font_regular(13.5)
+                font_regular(13.)
             },
             color,
         );
@@ -673,23 +751,24 @@ pub fn pill_tabs(ui: &mut Ui, p: Palette, selected: &mut usize, labels: &[&str])
     let mut changed = false;
     let count = labels.len();
     let avail = ui.available_width();
-    let compact = avail < 760.;
     let pad = 4.;
-    let item_w = ((avail - pad * 2.) / count as f32).max(76.);
-    let h = 40.;
+    let item_w = ((avail - pad * 2.) / count as f32).max(1.);
+    // Threshold per slot avoids icon disappearance when sidebar switches at 980px.
+    let compact = item_w < 84.;
+    let h = 38.;
     let (r, container) = ui.allocate_exact_size(vec2(avail, h), Sense::hover());
-    let track_fill = if p.dark {
-        rgb(15, 20, 30)
+    let (track_fill, track_stroke) = if p.dark {
+        (rgb(23, 30, 44), p.edge)
     } else {
-        p.surface_alt
+        (p.surface_alt, p.edge_subtle)
     };
-    let pill_fill = if p.dark { rgb(40, 52, 75) } else { p.panel };
-    let pill_border = if p.dark { rgb(66, 82, 114) } else { p.edge };
+    let pill_fill = if p.dark { rgb(44, 58, 86) } else { p.panel };
+    let pill_border = if p.dark { rgb(74, 94, 130) } else { p.edge };
     ui.painter().rect(
         r,
-        11,
+        10,
         track_fill,
-        Stroke::new(1., p.edge_subtle),
+        Stroke::new(1., track_stroke),
         StrokeKind::Inside,
     );
     let inner = r.shrink(pad);
@@ -709,17 +788,17 @@ pub fn pill_tabs(ui: &mut Ui, p: Palette, selected: &mut usize, labels: &[&str])
         let active = *selected == i;
         if active {
             ui.painter()
-                .add(p.pill_shadow().as_shape(slot, CornerRadius::same(8)));
+                .add(p.pill_shadow().as_shape(slot, CornerRadius::same(7)));
             ui.painter().rect(
                 slot,
-                8,
+                7,
                 pill_fill,
                 Stroke::new(1., pill_border),
                 StrokeKind::Inside,
             );
         } else if resp.hovered() || resp.has_focus() {
             ui.painter()
-                .rect_filled(slot, 8, p.hover.gamma_multiply(0.8));
+                .rect_filled(slot, 7, p.hover.gamma_multiply(0.8));
         }
 
         let icon_color = if active { p.blue } else { p.sub };
@@ -729,9 +808,9 @@ pub fn pill_tabs(ui: &mut Ui, p: Palette, selected: &mut usize, labels: &[&str])
             p.sub
         };
         let fid = if active {
-            font_medium(if compact { 12.5 } else { 13.5 })
+            font_medium(if compact { 12.5 } else { 13. })
         } else {
-            font_regular(if compact { 12.5 } else { 13.5 })
+            font_regular(if compact { 12.5 } else { 13. })
         };
         let galley = ui
             .painter()
@@ -740,8 +819,8 @@ pub fn pill_tabs(ui: &mut Ui, p: Palette, selected: &mut usize, labels: &[&str])
             ui.painter()
                 .galley(slot.center() - galley.size() * 0.5, galley, text_color);
         } else {
-            let icon_w = 16.;
-            let gap = 6.;
+            let icon_w = 15.;
+            let gap = 5.5;
             let total = icon_w + gap + galley.size().x;
             let start_x = slot.center().x - total * 0.5;
             setting_icon(
@@ -776,13 +855,30 @@ pub fn toggle_switch(ui: &mut Ui, p: Palette, on: &mut bool) -> Response {
         let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
         let radius = rect.height() * 0.5;
         let hovered = response.hovered();
-        let off_fill = if hovered { p.hover } else { p.surface_alt };
+        let off_fill = if p.dark {
+            if hovered {
+                rgb(36, 46, 66)
+            } else {
+                rgb(24, 31, 45)
+            }
+        } else if hovered {
+            p.hover
+        } else {
+            p.surface_alt
+        };
         let on_fill = if hovered { rgb(63, 112, 248) } else { BLUE };
+        let off_border = if p.dark {
+            if hovered {
+                rgb(118, 136, 168)
+            } else {
+                rgb(84, 99, 126)
+            }
+        } else {
+            p.sub.gamma_multiply(if hovered { 0.85 } else { 0.55 })
+        };
+        let off_thumb = if p.dark { rgb(156, 172, 200) } else { p.sub };
         let bg = off_fill.lerp_to_gamma(on_fill, how_on);
-        let border = p
-            .sub
-            .gamma_multiply(if hovered { 0.85 } else { 0.55 })
-            .lerp_to_gamma(on_fill, how_on);
+        let border = off_border.lerp_to_gamma(on_fill, how_on);
         ui.painter().rect(
             rect,
             radius,
@@ -795,14 +891,14 @@ pub fn toggle_switch(ui: &mut Ui, p: Palette, on: &mut bool) -> Response {
         let max_x = rect.right() - radius;
         let cx = lerp(min_x..=max_x, how_on);
         let thumb_r = lerp(6.2..=7.4, how_on) + if hovered { 0.4 } else { 0. };
-        let thumb_color = p.sub.lerp_to_gamma(Color32::WHITE, how_on);
+        let thumb_color = off_thumb.lerp_to_gamma(Color32::WHITE, how_on);
         ui.painter()
             .circle_filled(pos2(cx, rect.center().y), thumb_r, thumb_color);
     }
     response
 }
 
-/// Selectable Fluent chip tag with checkmark when active.
+/// Selectable Fluent chip tag with checkmark when active (height = CONTROL_H).
 pub fn chip_toggle(ui: &mut Ui, p: Palette, on: &mut bool, label: &str) -> Response {
     let active = *on;
     let fid = if active {
@@ -814,8 +910,8 @@ pub fn chip_toggle(ui: &mut Ui, p: Palette, on: &mut bool, label: &str) -> Respo
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), fid, text_color);
-    let w = galley.size().x + if active { 38. } else { 24. };
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(w, 32.), Sense::click());
+    let w = galley.size().x + if active { 36. } else { 24. };
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(w, CONTROL_H), Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
@@ -845,12 +941,12 @@ pub fn chip_toggle(ui: &mut Ui, p: Palette, on: &mut bool, label: &str) -> Respo
         );
         let mut text_x = rect.left() + 12.;
         if active {
-            let c = pos2(rect.left() + 14., rect.center().y);
+            let c = pos2(rect.left() + 13.5, rect.center().y);
             ui.painter().add(Shape::line(
-                vec![c + vec2(-4., 0.), c + vec2(-1., 3.), c + vec2(4.5, -3.)],
-                Stroke::new(1.8, p.blue),
+                vec![c + vec2(-3.8, 0.), c + vec2(-0.8, 3.), c + vec2(4.2, -3.)],
+                Stroke::new(1.75, p.blue),
             ));
-            text_x = rect.left() + 25.;
+            text_x = rect.left() + 24.;
         }
         ui.painter().galley(
             pos2(text_x, rect.center().y - galley.size().y * 0.5),
@@ -865,35 +961,46 @@ pub fn chip_toggle(ui: &mut Ui, p: Palette, on: &mut bool, label: &str) -> Respo
     resp
 }
 
-/// Modern rounded search input with painted search icon and inline clear button.
+/// Exact 32px-tall rounded search input with magnifying glass, Fluent focus ring and clear button.
 pub fn search_box(ui: &mut Ui, p: Palette, query: &mut String, hint: &str, width: f32) {
-    let frame = Frame::new()
-        .fill(p.panel)
-        .corner_radius(8)
-        .stroke(Stroke::new(1., p.edge))
-        .inner_margin(Margin::symmetric(10, 6));
-    frame.show(ui, |ui| {
-        ui.set_width((width - 20.).max(120.));
-        ui.horizontal(|ui| {
+    let (rect, _) = ui.allocate_exact_size(vec2(width.max(120.), CONTROL_H), Sense::hover());
+    let bg_idx = ui.painter().add(Shape::Noop);
+    let inner = rect.shrink2(vec2(10., 0.));
+
+    let mut focused = false;
+    let mut hovered = rect.contains(ui.ctx().pointer_hover_pos().unwrap_or(Pos2::new(-1., -1.)));
+
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
             ui.spacing_mut().item_spacing.x = 6.;
+            ui.spacing_mut().interact_size.y = 20.;
             let (icon, _) = ui.allocate_exact_size(vec2(14., 20.), Sense::hover());
             let c = icon.center() - vec2(1., 1.);
-            ui.painter()
-                .circle_stroke(c, 4.5, Stroke::new(1.4, p.muted));
+            let icon_c = if focused { p.blue } else { p.muted };
+            ui.painter().circle_stroke(c, 4.3, Stroke::new(1.4, icon_c));
             ui.painter().line_segment(
-                [c + vec2(3.2, 3.2), c + vec2(6.5, 6.5)],
-                Stroke::new(1.5, p.muted),
+                [c + vec2(3.1, 3.1), c + vec2(6.2, 6.2)],
+                Stroke::new(1.5, icon_c),
             );
+
             let clear_w = if query.is_empty() { 0. } else { 22. };
-            ui.add(
+            let te_resp = ui.add(
                 TextEdit::singleline(query)
                     .frame(Frame::NONE)
+                    .font(font_regular(13.))
+                    .margin(Margin::ZERO)
                     .align(Align2::LEFT_CENTER)
-                    .hint_text(RichText::new(hint).color(p.muted))
-                    .desired_width((ui.available_width() - clear_w).max(60.)),
+                    .hint_text(RichText::new(hint).font(font_regular(13.)).color(p.muted))
+                    .desired_width((ui.available_width() - clear_w).max(50.)),
             );
+            focused = te_resp.has_focus();
+            hovered = hovered || te_resp.hovered();
+
             if !query.is_empty() {
-                let (cr, rsp) = ui.allocate_exact_size(vec2(18., 20.), Sense::click());
+                let (cr, rsp) = ui.allocate_exact_size(vec2(18., 18.), Sense::click());
                 if rsp.hovered() {
                     ui.painter().circle_filled(cr.center(), 8., p.hover);
                 }
@@ -907,8 +1014,33 @@ pub fn search_box(ui: &mut Ui, p: Palette, query: &mut String, hint: &str, width
                     query.clear();
                 }
             }
-        });
-    });
+        },
+    );
+
+    let stroke = if focused {
+        Stroke::new(1.4, p.blue)
+    } else if hovered {
+        Stroke::new(1., p.blue.gamma_multiply(0.55))
+    } else {
+        Stroke::new(1., p.edge)
+    };
+    ui.painter()
+        .set(bg_idx, Shape::rect_filled(rect, 8., p.panel));
+    ui.painter()
+        .rect_stroke(rect, 8., stroke, StrokeKind::Inside);
+}
+
+/// Compact 26×26 rounded swatch button backed by egui's native color editor popup.
+pub fn color_swatch(ui: &mut Ui, rgb_val: &mut [u8; 3]) -> Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size = vec2(26., 26.);
+        ui.visuals_mut().widgets.inactive.corner_radius = 6.into();
+        ui.visuals_mut().widgets.hovered.corner_radius = 6.into();
+        ui.visuals_mut().widgets.active.corner_radius = 6.into();
+        ui.color_edit_button_srgb(rgb_val)
+            .on_hover_cursor(CursorIcon::PointingHand)
+    })
+    .inner
 }
 
 pub fn secondary_button(ui: &mut Ui, p: Palette, label: &str) -> Response {
@@ -917,7 +1049,7 @@ pub fn secondary_button(ui: &mut Ui, p: Palette, label: &str) -> Response {
             .fill(p.panel)
             .stroke(Stroke::new(1., p.edge))
             .corner_radius(8)
-            .min_size(vec2(0., 32.)),
+            .min_size(vec2(0., CONTROL_H)),
     )
     .on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -937,7 +1069,7 @@ pub fn danger_button(ui: &mut Ui, p: Palette, label: &str, filled: bool) -> Resp
             .fill(fill)
             .stroke(stroke)
             .corner_radius(8)
-            .min_size(vec2(0., 32.)),
+            .min_size(vec2(0., CONTROL_H)),
     )
     .on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -945,7 +1077,7 @@ pub fn danger_button(ui: &mut Ui, p: Palette, label: &str, filled: bool) -> Resp
 /// Fluent Settings grouped card section with subtle semibold title.
 pub fn setting_group(ui: &mut Ui, p: Palette, title: &str, content: impl FnOnce(&mut Ui)) {
     if !title.is_empty() {
-        ui.add_space(2.);
+        ui.add_space(3.);
         ui.label(RichText::new(title).font(font_semibold(12.5)).color(p.sub));
         ui.add_space(2.);
     }
@@ -960,7 +1092,7 @@ pub fn setting_group(ui: &mut Ui, p: Palette, title: &str, content: impl FnOnce(
             ui.spacing_mut().item_spacing.y = 0.;
             content(ui);
         });
-    ui.add_space(7.);
+    ui.add_space(8.);
 }
 
 pub fn row_divider(ui: &mut Ui, p: Palette) {
@@ -987,7 +1119,7 @@ pub fn setting_row(
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.;
+                    ui.spacing_mut().item_spacing.y = 1.5;
                     ui.label(RichText::new(title).font(font_medium(14.)).color(p.text));
                     if !desc.is_empty() {
                         ui.label(RichText::new(desc).font(font_regular(12.5)).color(p.sub));
@@ -1025,6 +1157,23 @@ pub fn globe(p: &Painter, center: Pos2, radius: f32, stroke: Stroke) {
         stroke,
     ));
     p.hline(center.x - radius..=center.x + radius, center.y, stroke);
+}
+
+pub fn warning_triangle(p: &Painter, center: Pos2, r: f32, color: Color32) {
+    let st = Stroke::new(1.75, color);
+    p.add(Shape::closed_line(
+        vec![
+            center + vec2(0., -r),
+            center + vec2(r * 1.05, r * 0.82),
+            center + vec2(-r * 1.05, r * 0.82),
+        ],
+        st,
+    ));
+    p.line_segment(
+        [center + vec2(0., -r * 0.35), center + vec2(0., r * 0.22)],
+        Stroke::new(1.8, color),
+    );
+    p.circle_filled(center + vec2(0., r * 0.52), 1.15, color);
 }
 
 pub fn nav_icon(p: &Painter, center: Pos2, page: usize, color: Color32) {
@@ -1105,14 +1254,12 @@ pub fn setting_icon(p: &Painter, center: Pos2, tab: usize, color: Color32) {
     let at = |x, y| center + vec2(x, y);
     match tab {
         0 => {
-            // Sliders (常规)
             for (y, dot_x) in [(-3.5, -2.5), (3.5, 2.5)] {
                 p.line_segment([at(-6.5, y), at(6.5, y)], s);
                 p.circle_filled(at(dot_x, y), 2.2, color);
             }
         }
         1 => {
-            // Link / connection (Clash 连接)
             p.rect_stroke(
                 Rect::from_center_size(at(-2.5, 0.), vec2(7., 4.5)),
                 2.2,
@@ -1127,7 +1274,6 @@ pub fn setting_icon(p: &Painter, center: Pos2, tab: usize, color: Color32) {
             );
         }
         2 => {
-            // Taskbar (任务栏)
             p.rect_stroke(
                 Rect::from_center_size(center, vec2(13., 10.)),
                 2,
@@ -1137,7 +1283,6 @@ pub fn setting_icon(p: &Painter, center: Pos2, tab: usize, color: Color32) {
             p.line_segment([at(-6., 2.), at(6., 2.)], s);
         }
         3 => {
-            // Floating pill (悬浮窗)
             p.rect_stroke(
                 Rect::from_center_size(center, vec2(13., 8.5)),
                 3,
@@ -1148,7 +1293,6 @@ pub fn setting_icon(p: &Painter, center: Pos2, tab: usize, color: Color32) {
             p.line_segment([at(-3.5, 1.5), at(1.5, 1.5)], s);
         }
         4 => {
-            // Bell (流量提醒)
             p.add(Shape::line(
                 vec![
                     at(-5.5, 3.5),
@@ -1163,14 +1307,12 @@ pub fn setting_icon(p: &Painter, center: Pos2, tab: usize, color: Color32) {
             p.circle_filled(at(0., 5.5), 1.5, color);
         }
         5 => {
-            // Database cylinders (数据管理)
             p.add(Shape::ellipse_stroke(at(0., -3.8), vec2(5.5, 2.2), s));
             p.line_segment([at(-5.5, -3.8), at(-5.5, 3.8)], s);
             p.line_segment([at(5.5, -3.8), at(5.5, 3.8)], s);
             p.add(Shape::ellipse_stroke(at(0., 3.8), vec2(5.5, 2.2), s));
         }
         _ => {
-            // Info circle (关于)
             p.circle_stroke(center, 6.5, s);
             p.circle_filled(at(0., -2.6), 1.1, color);
             p.line_segment([at(0., -0.4), at(0., 3.6)], Stroke::new(1.6, color));
@@ -1178,32 +1320,51 @@ pub fn setting_icon(p: &Painter, center: Pos2, tab: usize, color: Color32) {
     }
 }
 
+/// Distinct squircle badges for apps, circular monogram badges for domains (globe for raw IPs).
 pub fn badge(ui: &Ui, center: Pos2, name: &str, site: bool) {
     let p = ui.painter();
-    let h = name
+    let clean = if site {
+        name.strip_prefix("www.").unwrap_or(name)
+    } else {
+        display_app_name(name)
+    };
+    let h = clean
         .bytes()
-        .fold(0u32, |n, b| n.wrapping_mul(31) + b as u32);
+        .fold(2166136261u32, |n, b| n.wrapping_mul(16777619) ^ b as u32);
     let (light, dark) = [
         (BLUE, rgb(129, 166, 255)),
         (rgb(0, 140, 110), rgb(52, 216, 173)),
         (rgb(115, 79, 210), rgb(181, 153, 255)),
-        (rgb(196, 87, 31), rgb(255, 168, 104)),
-        (rgb(15, 119, 188), rgb(111, 200, 255)),
-        (rgb(195, 56, 91), rgb(255, 129, 154)),
-    ][h as usize % 6];
+        (rgb(206, 84, 34), rgb(255, 162, 102)),
+        (rgb(14, 126, 196), rgb(104, 198, 255)),
+        (rgb(204, 48, 86), rgb(255, 122, 150)),
+        (rgb(176, 116, 10), rgb(245, 196, 82)),
+        (rgb(14, 148, 156), rgb(78, 216, 224)),
+    ][h as usize % 8];
     let color = if ui.visuals().dark_mode { dark } else { light };
     let fill = color.gamma_multiply(if ui.visuals().dark_mode { 0.18 } else { 0.12 });
+    let ch = clean.chars().next().unwrap_or('?').to_ascii_uppercase();
     if site {
         p.circle_filled(center, 13., fill);
-        globe(p, center, 7.6, Stroke::new(1.35, color));
+        if clean.parse::<std::net::IpAddr>().is_ok() {
+            globe(p, center, 7.6, Stroke::new(1.35, color));
+        } else {
+            p.text(
+                center,
+                Align2::CENTER_CENTER,
+                ch,
+                font_semibold(13.5),
+                color,
+            );
+        }
         return;
     }
     p.rect_filled(Rect::from_center_size(center, Vec2::splat(26.)), 8, fill);
     p.text(
         center,
         Align2::CENTER_CENTER,
-        name.chars().next().unwrap_or('?').to_ascii_uppercase(),
-        font_semibold(14.),
+        ch,
+        font_semibold(13.5),
         color,
     );
 }

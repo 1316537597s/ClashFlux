@@ -15,7 +15,6 @@ impl App {
                     .inner_margin(Margin::symmetric(12, 14)),
             )
             .show(ui, |ui| {
-                // Crisp subtle architectural divider along right edge of sidebar.
                 let panel_rect = ui.max_rect().expand2(vec2(12., 14.));
                 ui.painter().vline(
                     panel_rect.right(),
@@ -58,7 +57,7 @@ impl App {
 
                 let bottom_reserve = item_h + 18.;
                 let free = ui.available_height() - bottom_reserve;
-                let quota_height = if short { 76. } else { 88. };
+                let quota_height = if short { 76. } else { 86. };
                 ui.add_space((free - quota_height - 10.).max(0.));
 
                 if free >= quota_height + 4. {
@@ -66,15 +65,23 @@ impl App {
                         vec2(ui.available_width(), quota_height),
                         Sense::click(),
                     );
-                    let border = if rsp.hovered() || rsp.has_focus() {
+                    let hovered = rsp.hovered() || rsp.has_focus();
+                    let border = if hovered {
                         p.blue.gamma_multiply(0.55)
                     } else {
                         p.edge
                     };
-                    let fill = if rsp.hovered() {
-                        if p.dark { p.hover } else { p.panel }
+                    // Elevated above rail surface in both light and dark themes.
+                    let fill = if p.dark {
+                        if hovered {
+                            rgb(34, 44, 64)
+                        } else {
+                            rgb(28, 37, 54)
+                        }
+                    } else if hovered {
+                        Color32::WHITE
                     } else {
-                        p.panel.gamma_multiply(if p.dark { 0.88 } else { 0.92 })
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 224)
                     };
                     ui.painter()
                         .rect(r, 10, fill, Stroke::new(1., border), StrokeKind::Inside);
@@ -83,7 +90,7 @@ impl App {
                     }
                     let state = self.worker.state.lock().unwrap();
                     let sub = state.subs.iter().find(|s| s.active);
-                    let at = r.left_top() + vec2(12., 17.);
+                    let at = r.left_top() + vec2(12., 16.);
                     left(ui.painter(), at, "当前套餐", font_medium(12.5), p.sub);
                     if let Some(s) = sub
                         && s.total != 0
@@ -96,24 +103,48 @@ impl App {
                         } else {
                             p.blue
                         };
+                        let pct_x = if hovered {
+                            right_font(
+                                ui.painter(),
+                                pos2(r.right() - 10., at.y),
+                                "›",
+                                font_semibold(14.),
+                                p.blue,
+                            );
+                            r.right() - 22.
+                        } else {
+                            r.right() - 12.
+                        };
                         right_font(
                             ui.painter(),
-                            pos2(r.right() - 12., at.y),
+                            pos2(pct_x, at.y),
                             format!("{:.0}%", ratio * 100.),
                             font_semibold(12.5),
                             bar_color,
                         );
-                        let value = format!("{} / {}", bytes(s.used), bytes(s.total));
-                        ellipsis(
+                        // Two-tone used / total typography cleanly centered between title and bar.
+                        let mid_y = r.top() + if short { 39. } else { 43. };
+                        let used_s = bytes(s.used);
+                        let used_r = left(
                             ui.painter(),
-                            Rect::from_min_max(
-                                pos2(r.left() + 12., at.y + 12.),
-                                pos2(r.right() - 12., r.bottom() - 20.),
-                            ),
-                            &value,
+                            pos2(at.x, mid_y),
+                            &used_s,
                             font_semibold(if compact { 12. } else { 13. }),
                             p.text,
                         );
+                        let rem = Rect::from_min_max(
+                            pos2(used_r.right() + 4., mid_y - 10.),
+                            pos2(r.right() - 10., mid_y + 10.),
+                        );
+                        if rem.width() > 24. {
+                            ellipsis(
+                                ui.painter(),
+                                rem,
+                                &format!("/ {}", bytes(s.total)),
+                                font_regular(if compact { 11. } else { 12. }),
+                                p.sub,
+                            );
+                        }
                         progress_colored(
                             ui.painter(),
                             Rect::from_min_size(
@@ -149,7 +180,7 @@ impl App {
         let active = i == self.page;
         if active {
             ui.painter().rect_filled(r, 9, p.selected);
-            let marker = Rect::from_center_size(r.left_center() + vec2(2.5, 0.), vec2(3., 18.));
+            let marker = Rect::from_center_size(r.left_center() + vec2(4.5, 0.), vec2(3., 16.));
             ui.painter().rect_filled(marker, 1.5, p.blue);
         } else if resp.hovered() || resp.has_focus() {
             ui.painter().rect_filled(r, 9, p.hover);
@@ -161,8 +192,13 @@ impl App {
         } else {
             p.sub
         };
-        let text_c = if active { p.blue } else { p.text };
-        let center = r.left_center() + vec2(24., 0.);
+        // In dark mode use bright primary text on active pill (>9:1 WCAG contrast).
+        let text_c = if active {
+            if p.dark { p.text } else { p.blue }
+        } else {
+            p.text
+        };
+        let center = r.left_center() + vec2(25., 0.);
         nav_icon(ui.painter(), center, i, icon_c);
         left(
             ui.painter(),
@@ -188,107 +224,125 @@ impl App {
                 s.transport.clone(),
             )
         };
-        ui.horizontal(|ui| {
-            ui.label(rich_bold(PAGES[self.page], 23.));
-            ui.add_space(4.);
 
-            let ok = status.is_empty() && tick > 0;
-            let label = if ok {
-                "Mihomo 已连接"
-            } else if tick == 0 {
-                "正在连接"
-            } else {
-                "正在重连"
-            };
-            let color = if ok { p.green } else { p.warn };
-            let text_galley =
+        // Fixed HEADER_H row guarantees identical vertical divider position across all 8 pages.
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), HEADER_H),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_height(HEADER_H);
+                ui.label(rich_bold(PAGES[self.page], 22.));
+                ui.add_space(4.);
+
+                let ok = status.is_empty() && tick > 0;
+                let label = if ok {
+                    "Mihomo 已连接"
+                } else if tick == 0 {
+                    "正在连接"
+                } else {
+                    "正在重连"
+                };
+                let color = if ok { p.green } else { p.warn };
+                let text_galley =
+                    ui.painter()
+                        .layout_no_wrap(label.to_owned(), font_medium(12.), p.text);
+                let pill_w = text_galley.size().x + 34.;
+                let (r, resp) = ui.allocate_exact_size(vec2(pill_w, 24.), Sense::click());
+                ui.painter().rect(
+                    r,
+                    12,
+                    color.gamma_multiply(if resp.hovered() { 0.18 } else { 0.11 }),
+                    Stroke::new(1., color.gamma_multiply(0.26)),
+                    StrokeKind::Inside,
+                );
+                let dot_c = r.left_center() + vec2(12., 0.);
                 ui.painter()
-                    .layout_no_wrap(label.to_owned(), font_medium(12.5), p.text);
-            let pill_w = text_galley.size().x + 36.;
-            let (r, resp) = ui.allocate_exact_size(vec2(pill_w, 26.), Sense::click());
-            ui.painter().rect(
-                r,
-                13,
-                color.gamma_multiply(if resp.hovered() { 0.18 } else { 0.11 }),
-                Stroke::new(1., color.gamma_multiply(0.26)),
-                StrokeKind::Inside,
-            );
-            let dot_c = r.left_center() + vec2(13., 0.);
-            ui.painter()
-                .circle_filled(dot_c, 5.5, color.gamma_multiply(0.24));
-            ui.painter().circle_filled(dot_c, 3.2, color);
-            ui.painter().galley(
-                pos2(r.left() + 24., r.center().y - text_galley.size().y * 0.5),
-                text_galley,
-                p.text,
-            );
-            if resp
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(format!(
-                    "{}\n点击进入 Clash 连接设置",
-                    if ok { &transport } else { &status }
-                ))
-                .clicked()
-            {
-                self.nav(7);
-                self.selected_set = 1;
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.page == 0 || self.page == 5 {
-                    segment(ui, p, &mut self.scope, &SCOPES, 68.);
-                } else if (1..=3).contains(&self.page) {
-                    let mut v = self.scope.saturating_sub(1);
-                    segment(ui, p, &mut v, &SCOPES[1..], 68.);
-                    self.scope = v + 1;
-                } else if self.page == 7 {
-                    if let Some(at) = self.saved_at {
-                        let elapsed = at.elapsed();
-                        if elapsed < std::time::Duration::from_secs(3) {
-                            let label = if self.notice.is_empty() {
-                                "已自动保存"
-                            } else {
-                                &self.notice
-                            };
-                            pill_badge(
-                                ui,
-                                p.green.gamma_multiply(if p.dark { 0.18 } else { 0.12 }),
-                                p.green,
-                                &format!("✓  {label}"),
-                            );
-                            ui.ctx().request_repaint_after(
-                                std::time::Duration::from_secs(3).saturating_sub(elapsed),
-                            );
-                        } else {
-                            self.saved_at = None;
-                            if self.notice == "已自动保存" {
-                                self.notice.clear();
-                            }
-                        }
-                    } else {
-                        ui.label(
-                            RichText::new("修改即自动保存")
-                                .font(font_regular(12.5))
-                                .color(p.muted),
-                        );
-                    }
+                    .circle_filled(dot_c, 5.2, color.gamma_multiply(0.24));
+                ui.painter().circle_filled(dot_c, 3.0, color);
+                ui.painter().galley(
+                    pos2(r.left() + 22., r.center().y - text_galley.size().y * 0.5),
+                    text_galley,
+                    p.text,
+                );
+                if resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(format!(
+                        "{}\n点击进入 Clash 连接设置",
+                        if ok { &transport } else { &status }
+                    ))
+                    .clicked()
+                {
+                    self.nav(7);
+                    self.selected_set = 1;
                 }
-            });
-        });
 
-        ui.add_space(6.);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.page == 0 || self.page == 5 {
+                        segment(ui, p, &mut self.scope, &SCOPES, 66.);
+                    } else if (1..=3).contains(&self.page) {
+                        let mut v = self.scope.saturating_sub(1);
+                        segment(ui, p, &mut v, &SCOPES[1..], 66.);
+                        self.scope = v + 1;
+                    } else if self.page == 7 {
+                        if let Some(at) = self.saved_at {
+                            let elapsed = at.elapsed();
+                            if elapsed < std::time::Duration::from_secs(3) {
+                                let label = if self.notice.is_empty() {
+                                    "已自动保存"
+                                } else {
+                                    &self.notice
+                                };
+                                pill_badge(
+                                    ui,
+                                    p.green.gamma_multiply(if p.dark { 0.18 } else { 0.12 }),
+                                    p.green,
+                                    &format!("✓  {label}"),
+                                );
+                                ui.ctx().request_repaint_after(
+                                    std::time::Duration::from_secs(3).saturating_sub(elapsed),
+                                );
+                            } else {
+                                self.saved_at = None;
+                                if self.notice == "已自动保存" {
+                                    self.notice.clear();
+                                }
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("修改即自动保存")
+                                    .font(font_regular(12.5))
+                                    .color(p.muted),
+                            );
+                        }
+                    }
+                });
+            },
+        );
+
+        ui.add_space(2.);
         row_divider(ui, p);
-        ui.add_space(8.);
+        ui.add_space(4.);
 
-        for msg in [&err, &self.error, &self.query_error, &self.shell_error] {
+        // Keep Taskbar shell warning inside Settings -> 任务栏 when viewing that tab to avoid duplicate banners.
+        let show_shell_global = !(self.page == 7 && self.selected_set == 2);
+        for msg in [
+            err.as_str(),
+            self.error.as_str(),
+            self.query_error.as_str(),
+            if show_shell_global {
+                self.shell_error.as_str()
+            } else {
+                ""
+            },
+        ] {
             if !msg.is_empty() {
                 status_banner(ui, p, p.warn, msg);
-                ui.add_space(4.);
+                ui.add_space(2.);
             }
         }
         if !self.notice.is_empty() && self.page != 7 {
             status_banner(ui, p, p.green, &self.notice);
-            ui.add_space(4.);
+            ui.add_space(2.);
         }
         if !status.is_empty() && self.scope > 0 && self.page == 0 {
             status_banner(
@@ -297,7 +351,7 @@ impl App {
                 p.warn,
                 &format!("{status}  ·  点击上方连接状态进入设置"),
             );
-            ui.add_space(4.);
+            ui.add_space(2.);
         }
     }
 
@@ -324,8 +378,8 @@ impl App {
                     if i > 0 {
                         ui.painter().vline(
                             x0,
-                            r.shrink2(vec2(0., 12.)).y_range(),
-                            Stroke::new(1., p.edge_subtle),
+                            r.shrink2(vec2(0., 13.)).y_range(),
+                            Stroke::new(1., p.edge.gamma_multiply(0.85)),
                         );
                     }
                     let rsp = ui.interact(cell, resp.id.with(i), Sense::click());
@@ -400,7 +454,7 @@ impl App {
 
     pub(super) fn overview(&mut self, ui: &mut Ui, p: Palette) {
         self.totals(ui, p);
-        ui.add_space(2.);
+        ui.add_space(4.);
         let rates = self.worker.state.lock().unwrap().data.rates[self.scope];
         let side_by_side = ui.available_width() >= 720.;
         let row_height = if side_by_side {
@@ -419,7 +473,7 @@ impl App {
             .inner_margin(Margin::symmetric(18, 14))
             .show(ui, |ui| {
                 let (title, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::hover());
+                    ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::hover());
                 let wide = title.width() >= 660.;
                 let mut cursor_x = title.left();
                 for (i, (label, c)) in [("下载", p.blue), ("上传", p.green)]
@@ -432,7 +486,6 @@ impl App {
                         9,
                         c.gamma_multiply(if p.dark { 0.17 } else { 0.11 }),
                     );
-                    // Crisp custom vector arrow (down / up).
                     let st = Stroke::new(1.9, c);
                     if i == 0 {
                         ui.painter().line_segment(
@@ -479,17 +532,18 @@ impl App {
                         if wide { 24. } else { 20. },
                         p,
                     );
-                    cursor_x = (val_rect.right() + if wide { 36. } else { 22. })
-                        .max(title.left() + if wide { 245. } else { 210. });
+                    // Stable minimum anchor prevents Upload label jitter as Download digits change.
+                    cursor_x = (val_rect.right() + if wide { 28. } else { 20. })
+                        .max(title.left() + if wide { 264. } else { 212. });
                 }
 
                 let rect = Rect::from_min_size(
-                    pos2(title.right() - 116., title.center().y - 16.),
-                    vec2(116., 32.),
+                    pos2(title.right() - 114., title.center().y - CONTROL_H * 0.5),
+                    vec2(114., CONTROL_H),
                 );
                 ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
                     ComboBox::from_id_salt("time")
-                        .width(116.)
+                        .width(114.)
                         .selected_text(format!("近 {} 分钟", self.minutes))
                         .show_ui(ui, |ui| {
                             for n in [15, 30, 60] {
@@ -513,43 +567,45 @@ impl App {
         if self.scope == 0 {
             let adapter = self.worker.state.lock().unwrap().adapter.clone();
             let mut open_settings = false;
-            card(p).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.;
-                        ui.horizontal(|ui| {
+            card(p)
+                .inner_margin(Margin::symmetric(18, 14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("当前统计网卡")
+                                        .font(font_medium(13.))
+                                        .color(p.sub),
+                                );
+                                pill_badge(
+                                    ui,
+                                    p.selected,
+                                    p.blue,
+                                    if adapter.is_empty() {
+                                        "未连接"
+                                    } else {
+                                        &adapter
+                                    },
+                                );
+                            });
                             ui.label(
-                                RichText::new("当前统计网卡")
-                                    .font(font_medium(13.))
-                                    .color(p.sub),
-                            );
-                            pill_badge(
-                                ui,
-                                p.selected,
-                                p.blue,
-                                if adapter.is_empty() {
-                                    "未连接"
-                                } else {
-                                    &adapter
-                                },
+                                RichText::new(
+                                    "网卡模式统计所选物理或虚拟接口的全部流量。切换至「代理」或「直连」可查看应用与网站排行。",
+                                )
+                                .font(font_regular(12.5))
+                                .color(p.sub),
                             );
                         });
-                        ui.label(
-                            RichText::new(
-                                "网卡模式统计所选物理或虚拟接口的全部流量。切换至「代理」或「直连」可查看应用与网站排行。",
-                            )
-                            .font(font_regular(12.5))
-                            .color(p.sub),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if secondary_button(ui, p, "切换网卡 ›").clicked() {
-                            open_settings = true;
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if secondary_button(ui, p, "切换网卡 ›").clicked() {
+                                open_settings = true;
+                            }
+                        });
                     });
                 });
-            });
             if open_settings {
                 self.nav(7);
                 self.selected_set = 0;
@@ -642,16 +698,29 @@ impl App {
                             .rect_filled(r.expand2(vec2(7., -2.)), 8, p.surface_alt);
                     }
                     badge(ui, r.left_center() + vec2(13., 0.), name, page == 3);
-                    let bar_x = r.left() + r.width() * 0.47;
+                    let bar_x =
+                        (r.left() + r.width() * 0.44).clamp(r.left() + 144., r.left() + 206.);
                     let text_rect = Rect::from_min_max(
                         r.left_top() + vec2(36., 0.),
                         pos2(bar_x - 10., r.bottom()),
                     );
-                    ellipsis(ui.painter(), text_rect, name, font_medium(14.), p.text);
+                    let display_name = if page == 2 {
+                        display_app_name(name)
+                    } else {
+                        name.as_str()
+                    };
+                    ellipsis(
+                        ui.painter(),
+                        text_rect,
+                        display_name,
+                        font_medium(14.),
+                        p.text,
+                    );
                     let ratio = flow.total() as f32 / rows[0].1.total().max(1) as f32;
+                    let bar_right = (r.right() - 86.).max(bar_x + 18.);
                     let bar = Rect::from_min_max(
                         pos2(bar_x, r.center().y - 3.),
-                        pos2(r.right() - 86., r.center().y + 3.),
+                        pos2(bar_right, r.center().y + 3.),
                     );
                     progress(ui.painter(), bar, ratio, p);
                     right_font(

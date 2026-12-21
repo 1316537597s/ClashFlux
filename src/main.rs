@@ -10,6 +10,14 @@ mod store;
 mod ui;
 
 fn run() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    unsafe {
+        // Opt into Per-Monitor V2 DPI before creating any tray/floating/taskbar HWNDs
+        // (especially when launched hidden before eframe initializes).
+        windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
     let dir = std::env::current_exe()?
         .parent()
         .ok_or_else(|| anyhow::anyhow!("无法确定程序目录"))?

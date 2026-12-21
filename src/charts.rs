@@ -53,6 +53,84 @@ fn byte_scale(peak: u64) -> (&'static str, f64, f64) {
     (unit, step, step * scale * 3.)
 }
 
+fn dashed_hline(painter: &Painter, x_range: Rangef, y: f32, stroke: Stroke) {
+    let mut x = x_range.min;
+    let dash = 4.0;
+    let gap = 4.0;
+    while x < x_range.max {
+        let end = (x + dash).min(x_range.max);
+        painter.line_segment([pos2(x, y), pos2(end, y)], stroke);
+        x += dash + gap;
+    }
+}
+
+/// Non-overshooting Fritsch-Carlson monotone cubic Hermite interpolation
+/// for sparse archived segments so curves flow smoothly without dipping below zero.
+fn smooth_run(pts: &[Pos2], y_min: f32, y_max: f32) -> Vec<Pos2> {
+    if pts.len() < 3 {
+        return pts.to_vec();
+    }
+    let n = pts.len();
+    let mut dx = vec![0.0_f32; n - 1];
+    let mut m = vec![0.0_f32; n - 1];
+    for i in 0..n - 1 {
+        dx[i] = (pts[i + 1].x - pts[i].x).max(0.01);
+        m[i] = (pts[i + 1].y - pts[i].y) / dx[i];
+    }
+    let mut tangents = vec![0.0_f32; n];
+    tangents[0] = m[0];
+    tangents[n - 1] = m[n - 2];
+    for i in 1..n - 1 {
+        if m[i - 1] * m[i] <= 0. {
+            tangents[i] = 0.;
+        } else {
+            tangents[i] = (m[i - 1] + m[i]) * 0.5;
+        }
+    }
+    for i in 0..n - 1 {
+        if m[i].abs() < 1e-6 {
+            tangents[i] = 0.;
+            tangents[i + 1] = 0.;
+        } else {
+            let a = tangents[i] / m[i];
+            let b = tangents[i + 1] / m[i];
+            let s = a * a + b * b;
+            if s > 9.0 {
+                let tau = 3.0 / s.sqrt();
+                tangents[i] = tau * a * m[i];
+                tangents[i + 1] = tau * b * m[i];
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(n * 5);
+    for i in 0..n - 1 {
+        let p0 = pts[i];
+        let p1 = pts[i + 1];
+        let h = dx[i];
+        let steps = if h > 16. {
+            6
+        } else if h > 6. {
+            3
+        } else {
+            1
+        };
+        for s in 0..steps {
+            let t = s as f32 / steps as f32;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let h00 = 2. * t3 - 3. * t2 + 1.;
+            let h10 = t3 - 2. * t2 + t;
+            let h01 = -2. * t3 + 3. * t2;
+            let h11 = t3 - t2;
+            let y = (h00 * p0.y + h10 * h * tangents[i] + h01 * p1.y + h11 * h * tangents[i + 1])
+                .clamp(y_min, y_max);
+            out.push(pos2(p0.x + h * t, y));
+        }
+    }
+    out.push(pts[n - 1]);
+    out
+}
+
 pub fn curve(
     ui: &mut Ui,
     p: Palette,
@@ -67,15 +145,35 @@ pub fn curve(
         return;
     }
     let start = end - minutes * 60;
-    let series =
-        &series[series.partition_point(|v| v.0 < start)..series.partition_point(|v| v.0 <= end)];
-    let peak = series
+    let first_in = series.partition_point(|v| v.0 < start);
+    let end_in = series.partition_point(|v| v.0 <= end);
+    // Include one leading anchor point (up to 60s before `start`) so the left edge interpolates cleanly.
+    let mut visible: Vec<(i64, Flow)> = Vec::with_capacity(end_in.saturating_sub(first_in) + 1);
+    if first_in > 0 && first_in < end_in {
+        let prev = series[first_in - 1];
+        let next = series[first_in];
+        if start - prev.0 <= 60 && next.0 - prev.0 <= 120 && next.0 > start {
+            let frac = (start - prev.0) as f64 / (next.0 - prev.0) as f64;
+            let lerp_u64 =
+                |a: u64, b: u64| (a as f64 + (b as f64 - a as f64) * frac).round() as u64;
+            visible.push((
+                start,
+                Flow {
+                    down: lerp_u64(prev.1.down, next.1.down),
+                    up: lerp_u64(prev.1.up, next.1.up),
+                },
+            ));
+        }
+    }
+    visible.extend_from_slice(&series[first_in..end_in]);
+
+    let peak = visible
         .iter()
         .map(|v| v.1.down.max(v.1.up))
         .max()
         .unwrap_or(0);
     let (unit, step, max) = speed_scale(if peak == 0 { 1024 } else { peak });
-    let r = Rect::from_min_max(area.min + vec2(68., 12.), area.max - vec2(16., 26.));
+    let r = Rect::from_min_max(area.min + vec2(60., 12.), area.max - vec2(16., 26.));
     let painter = ui.painter();
     let x = |t| r.left() + (t - start) as f32 / (end - start) as f32 * r.width();
     let y = |v: u64| r.bottom() - r.height() * (v as f64 / max) as f32;
@@ -91,26 +189,33 @@ pub fn curve(
             12.,
             p.muted,
         );
-        let grid_color = if i == 0 {
-            p.edge
+        if i == 0 {
+            painter.hline(r.x_range(), gy, Stroke::new(1., p.edge));
         } else {
-            p.edge_subtle
-                .gamma_multiply(if p.dark { 0.9 } else { 0.85 })
-        };
-        painter.hline(r.x_range(), gy, Stroke::new(1., grid_color));
+            dashed_hline(
+                painter,
+                r.x_range(),
+                gy,
+                Stroke::new(
+                    1.,
+                    p.edge_subtle.gamma_multiply(if p.dark { 1.0 } else { 0.9 }),
+                ),
+            );
+        }
     }
 
-    let divisions = if r.width() >= 760. {
-        15
-    } else if minutes % 10 == 0 {
-        10
+    let divisions = if r.width() >= 820. {
+        if minutes == 15 { 15 } else { 10 }
+    } else if r.width() >= 540. {
+        if minutes % 10 == 0 { 6 } else { 5 }
     } else {
         5
     };
     for i in 0..=divisions {
         let t = start + i * (end - start) / divisions;
+        let lx = x(t).clamp(r.left() + 14., area.right() - 18.);
         painter.text(
-            pos2(x(t), r.bottom() + 16.),
+            pos2(lx, r.bottom() + 16.),
             Align2::CENTER_CENTER,
             format_time(t, "%H:%M"),
             font_regular(12.),
@@ -118,7 +223,7 @@ pub fn curve(
         );
     }
 
-    if series.is_empty() {
+    if visible.is_empty() {
         let tag = Rect::from_center_size(r.center(), vec2(136., 32.));
         painter.rect(
             tag,
@@ -137,12 +242,9 @@ pub fn curve(
         return;
     }
 
-    // Archived points are minute-level; live points are second-level. Break gaps cleanly.
     let live = |t| live_since.is_some_and(|since| t >= since);
     for (down, color) in [(true, p.blue), (false, p.green)] {
         let mut mesh = Mesh::default();
-        mesh.reserve_vertices(series.len() * 2);
-        mesh.reserve_triangles(series.len() * 2);
         let mut lines = Vec::new();
         let point = |t, f: Flow| pos2(x(t), y(if down { f.down } else { f.up }));
         let top_alpha = if down {
@@ -152,30 +254,48 @@ pub fn curve(
         } else {
             0.16
         };
-        for run in series.chunk_by(|a, b| b.0 - a.0 <= if live(a.0) { 3 } else { 60 }) {
-            let mut line = Vec::with_capacity(run.len());
-            for &(t, f) in run {
-                let pt = point(t, f);
+        let mid_alpha = top_alpha * 0.28;
+
+        for run in visible.chunk_by(|a, b| {
+            let dt = b.0 - a.0;
+            if live(a.0) {
+                dt <= 3
+            } else if live(b.0) {
+                // Bridge archived minute bucket seamlessly into live 1-second samples.
+                dt <= 125
+            } else {
+                dt <= 65
+            }
+        }) {
+            let raw_pts: Vec<Pos2> = run.iter().map(|&(t, f)| point(t, f)).collect();
+            let line = smooth_run(&raw_pts, r.top(), r.bottom());
+            // Two-stop exponential vertical fade mesh (top -> 55% mid -> bottom).
+            for (idx, &pt) in line.iter().enumerate() {
+                let mid_y = pt.y + (r.bottom() - pt.y) * 0.55;
                 let k = mesh.vertices.len() as u32;
                 mesh.colored_vertex(pt, color.gamma_multiply(top_alpha));
-                mesh.colored_vertex(pos2(pt.x, r.bottom()), color.gamma_multiply(0.01));
-                if !line.is_empty() {
-                    mesh.add_triangle(k - 2, k - 1, k);
-                    mesh.add_triangle(k - 1, k + 1, k);
+                mesh.colored_vertex(pos2(pt.x, mid_y), color.gamma_multiply(mid_alpha));
+                mesh.colored_vertex(pos2(pt.x, r.bottom()), color.gamma_multiply(0.0));
+                if idx > 0 {
+                    // Upper quad (top..mid)
+                    mesh.add_triangle(k - 3, k - 2, k);
+                    mesh.add_triangle(k - 2, k + 1, k);
+                    // Lower quad (mid..bottom)
+                    mesh.add_triangle(k - 2, k - 1, k + 1);
+                    mesh.add_triangle(k - 1, k + 2, k + 1);
                 }
-                line.push(pt);
             }
             if line.len() > 1 {
                 lines.push(Shape::line(line, Stroke::new(2., color)));
-            } else {
-                lines.push(Shape::circle_filled(line[0], 2.2, color));
+            } else if let Some(&pt) = line.first() {
+                lines.push(Shape::circle_filled(pt, 2.2, color));
             }
         }
         painter.add(Shape::mesh(mesh));
         painter.extend(lines);
-        if let Some(&(t, f)) = series.last() {
+        if let Some(&(t, f)) = visible.last() {
             let tip = point(t, f);
-            painter.circle_filled(tip, 7.5, color.gamma_multiply(0.20));
+            painter.circle_filled(tip, 7.5, color.gamma_multiply(0.22));
             painter.circle(tip, 4.2, color, Stroke::new(1.6, p.panel));
         }
     }
@@ -183,8 +303,8 @@ pub fn curve(
     if let Some(pos) = response.hover_pos()
         && r.contains(pos)
     {
-        let k = series.partition_point(|v| x(v.0) < pos.x);
-        let near = &series[k.saturating_sub(1)..(k + 1).min(series.len())];
+        let k = visible.partition_point(|v| x(v.0) < pos.x);
+        let near = &visible[k.saturating_sub(1)..(k + 1).min(visible.len())];
         if let Some(&(t, f)) = near
             .iter()
             .min_by(|a, b| (x(a.0) - pos.x).abs().total_cmp(&(x(b.0) - pos.x).abs()))
@@ -231,12 +351,16 @@ pub fn history_bars(ui: &mut Ui, p: Palette, rows: &Ranking) {
     if rows.is_empty() {
         return;
     }
-    // Header legend row
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("流量趋势")
                 .font(font_semibold(14.))
                 .color(p.text),
+        );
+        ui.label(
+            RichText::new("仅汇总有采样记录的日期")
+                .font(font_regular(12.))
+                .color(p.muted),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             for (label, c) in [("上传", p.green), ("下载", p.blue)] {
@@ -255,7 +379,7 @@ pub fn history_bars(ui: &mut Ui, p: Palette, rows: &Ranking) {
     if !ui.is_rect_visible(area) {
         return;
     }
-    let r = Rect::from_min_max(area.min + vec2(62., 8.), area.max - vec2(10., 24.));
+    let r = Rect::from_min_max(area.min + vec2(58., 8.), area.max - vec2(10., 24.));
     let painter = ui.painter();
 
     for i in 0..=3 {
@@ -269,11 +393,11 @@ pub fn history_bars(ui: &mut Ui, p: Palette, rows: &Ranking) {
             11.5,
             p.muted,
         );
-        painter.hline(
-            r.x_range(),
-            gy,
-            Stroke::new(1., if i == 0 { p.edge } else { p.edge_subtle }),
-        );
+        if i == 0 {
+            painter.hline(r.x_range(), gy, Stroke::new(1., p.edge));
+        } else {
+            dashed_hline(painter, r.x_range(), gy, Stroke::new(1., p.edge_subtle));
+        }
     }
 
     let step_x = r.width() / rows.len() as f32;
@@ -286,7 +410,8 @@ pub fn history_bars(ui: &mut Ui, p: Palette, rows: &Ranking) {
     let mut label_end = r.left();
     for (i, (d, f)) in rows.iter().rev().enumerate() {
         let cx = r.left() + (i as f32 + 0.5) * step_x;
-        if hovered_idx == Some(i) {
+        let is_hovered = hovered_idx == Some(i);
+        if is_hovered {
             let band = Rect::from_min_max(
                 pos2(r.left() + i as f32 * step_x + 1., r.top()),
                 pos2(r.left() + (i + 1) as f32 * step_x - 1., r.bottom()),
@@ -297,21 +422,32 @@ pub fn history_bars(ui: &mut Ui, p: Palette, rows: &Ranking) {
         let down_h = f.down as f32 * scale_y;
         let up_h = f.up as f32 * scale_y;
         let mid = r.bottom() - down_h;
+        let down_c = if is_hovered {
+            p.blue.gamma_multiply(1.12)
+        } else {
+            p.blue
+        };
+        let up_c = if is_hovered {
+            p.green.gamma_multiply(1.12)
+        } else {
+            p.green
+        };
+
         if f.down > 0 {
             let corner = if f.up == 0 {
                 CornerRadius {
                     nw: 4,
                     ne: 4,
-                    sw: 1,
-                    se: 1,
+                    sw: 0,
+                    se: 0,
                 }
             } else {
-                CornerRadius::same(1)
+                CornerRadius::ZERO
             };
             painter.rect_filled(
                 Rect::from_min_size(pos2(cx - width * 0.5, mid), vec2(width, down_h.max(1.5))),
                 corner,
-                p.blue,
+                down_c,
             );
         }
         if f.up > 0 {
@@ -319,8 +455,8 @@ pub fn history_bars(ui: &mut Ui, p: Palette, rows: &Ranking) {
             let corner = CornerRadius {
                 nw: 4,
                 ne: 4,
-                sw: 1,
-                se: 1,
+                sw: 0,
+                se: 0,
             };
             painter.rect_filled(
                 Rect::from_min_size(
@@ -328,19 +464,27 @@ pub fn history_bars(ui: &mut Ui, p: Palette, rows: &Ranking) {
                     vec2(width, (mid - top).max(1.5)),
                 ),
                 corner,
-                p.green,
+                up_c,
             );
         }
-        let label_x = cx.clamp(r.left() + 34., r.right() - 34.);
-        if label_x - 34. >= label_end {
+
+        // Format daily YYYY-MM-DD ticks compactly as MM-DD to avoid crowding.
+        let tick_label = if d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-' {
+            &d[5..]
+        } else {
+            d.as_str()
+        };
+        let half_w = 24.;
+        let label_x = cx.clamp(r.left() + half_w, r.right() - half_w);
+        if label_x - half_w >= label_end {
             painter.text(
                 pos2(label_x, r.bottom() + 14.),
                 Align2::CENTER_CENTER,
-                d,
+                tick_label,
                 font_regular(11.5),
-                p.muted,
+                if is_hovered { p.text } else { p.muted },
             );
-            label_end = label_x + 42.;
+            label_end = label_x + half_w + 10.;
         }
     }
 

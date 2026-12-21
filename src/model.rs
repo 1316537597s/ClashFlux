@@ -93,6 +93,7 @@ pub struct Config {
     pub hidden: bool,
     pub bar: Widget,
     pub float: Widget,
+    pub float_pos: Option<[i32; 2]>,
     // -1 永久，0 不保存，正数按自然日计。
     pub days: [i32; 6],
     pub alerts: [bool; 5],
@@ -133,9 +134,10 @@ impl Default for Config {
             hidden: false,
             bar: Widget::default(),
             float: Widget {
-                size: 16,
+                size: 14,
                 ..Default::default()
             },
+            float_pos: None,
             days: [-1, -1, 90, -1, 7, 0],
             alerts: [false; 5],
             limits: [5., 80., 1., 10., 3.],

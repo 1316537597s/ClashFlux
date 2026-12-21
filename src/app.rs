@@ -301,12 +301,13 @@ impl App {
             let from = now() - 60 * self.minutes;
             let points = &mut self.cache.points;
             if reload {
-                *points = self.db.trend(self.scope, from)?
+                // Include one extra minute before `from` so the curve anchors cleanly to the left axis.
+                *points = self.db.trend(self.scope, from - 60)?;
             }
             let state = self.worker.state.lock().unwrap();
             self.cache.live_since = state.rates.front().map(|s| s.0);
             points.retain(|x| {
-                x.0 >= from && self.cache.live_since.is_none_or(|first| x.0 + 60 <= first)
+                x.0 >= from - 60 && self.cache.live_since.is_none_or(|first| x.0 + 60 <= first)
             });
             points.extend(
                 state
@@ -335,8 +336,6 @@ impl App {
             if (2..=5).contains(&self.page) {
                 let kind = if self.page == 5 { 0 } else { self.page - 1 };
                 let mut list = if kind != 0 && a < day && day <= b {
-                    // In a live report only today changes. A new filter, cleanup,
-                    // settings change or midnight invalidates the closed days.
                     if reload {
                         self.past = self.db.totals(
                             self.scope,
@@ -416,6 +415,17 @@ impl App {
                         self.error = e.to_string()
                     }
                 }
+                Action::FloatPos(x, y) => {
+                    let pos = Some([x, y]);
+                    if self.cfg.float_pos != pos {
+                        let mut c = self.cfg.clone();
+                        c.float_pos = pos;
+                        self.edit.float_pos = pos;
+                        if let Err(e) = self.commit(c, None) {
+                            self.error = e.to_string();
+                        }
+                    }
+                }
             }
         }
         if let Some(ctx) = ctx {
@@ -466,59 +476,77 @@ impl App {
                 .unwrap_or_default();
             self.dirty = false;
             let mut s = self.worker.state.lock().unwrap();
+            let spark_scope = usize::from(
+                self.cfg.float.items[0]
+                    || self.cfg.float.items[1]
+                    || !(self.cfg.float.items[2] || self.cfg.float.items[3]),
+            );
+            let sparkline = if self.cfg.floating {
+                let n = s.rates.len();
+                s.rates
+                    .iter()
+                    .skip(n.saturating_sub(36))
+                    .filter_map(|(_, r)| r[spark_scope])
+                    .collect()
+            } else {
+                Vec::new()
+            };
             self.desktop.update(Some(Display {
-                tick: s.tick,
                 config: self.cfg.clone(),
                 rates: s.data.rates,
                 totals: self.cache.proxy,
                 left: s.subs.iter().find(|v| v.active).and_then(Sub::left),
+                sparkline,
                 notices: std::mem::take(&mut s.notices),
             }));
         }
     }
 
-    fn range_picker(&mut self, ui: &mut Ui, p: Palette) {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.;
-            segment_soft(
-                ui,
-                p,
-                &mut self.period,
-                &["今日", "本周", "本月", "全部", "自定义"],
-                64.,
+    fn custom_date_row(&mut self, ui: &mut Ui, p: Palette) {
+        if self.period != 4 {
+            return;
+        }
+        toolbar_row(ui, |ui| {
+            ui.label(
+                RichText::new("日期范围")
+                    .font(font_regular(12.5))
+                    .color(p.sub),
             );
-            if self.period == 4 {
-                ui.add(
-                    TextEdit::singleline(&mut self.start)
-                        .font(font_mono(13.))
-                        .margin(Margin::symmetric(8, 6))
-                        .desired_width(98.)
-                        .hint_text("YYYY-MM-DD"),
-                );
-                ui.label(RichText::new("至").font(font_regular(13.)).color(p.sub));
-                ui.add(
-                    TextEdit::singleline(&mut self.end)
-                        .font(font_mono(13.))
-                        .margin(Margin::symmetric(8, 6))
-                        .desired_width(98.)
-                        .hint_text("YYYY-MM-DD"),
-                );
-            } else if let Some((from, to)) = self.range() {
-                let dates = match self.period {
-                    0 => to.to_string(),
-                    3 => "全部已保留记录".into(),
-                    _ => format!("{from}  至  {to}"),
-                };
-                ui.label(RichText::new(dates).font(font_regular(13.)).color(p.sub));
-            }
+            ui.add_sized(
+                vec2(104., CONTROL_H),
+                TextEdit::singleline(&mut self.start)
+                    .font(font_mono(13.))
+                    .margin(Margin::symmetric(8, 6))
+                    .hint_text("YYYY-MM-DD"),
+            );
+            ui.label(RichText::new("至").font(font_regular(13.)).color(p.sub));
+            ui.add_sized(
+                vec2(104., CONTROL_H),
+                TextEdit::singleline(&mut self.end)
+                    .font(font_mono(13.))
+                    .margin(Margin::symmetric(8, 6))
+                    .hint_text("YYYY-MM-DD"),
+            );
             if self.range().is_none() {
                 ui.label(
-                    RichText::new("日期需为 YYYY-MM-DD，且起始日期不能晚于结束日期")
+                    RichText::new("格式应为 YYYY-MM-DD，且起始日期不能晚于结束日期")
                         .font(font_regular(12.5))
                         .color(p.warn),
                 );
             }
         });
+    }
+
+    fn period_caption(&self) -> Option<String> {
+        if self.period == 4 {
+            return None;
+        }
+        let (from, to) = self.range()?;
+        Some(match self.period {
+            0 => to.to_string(),
+            3 => "全部已保留记录".into(),
+            _ => format!("{from} 至 {to}"),
+        })
     }
 
     fn connections(&mut self, ui: &mut Ui, p: Palette) {
@@ -543,48 +571,102 @@ impl App {
                 .collect()
         };
 
-        ui.horizontal_wrapped(|ui| {
+        // Row 1: Unified exact-height 32px toolbar row.
+        let search_w = if ui.available_width() < 700. {
+            190.
+        } else {
+            250.
+        };
+        toolbar_row(ui, |ui| {
             let mut index = usize::from(self.archived);
-            segment_soft(ui, p, &mut index, &["当前连接", "连接历史"], 88.);
+            segment_soft(ui, p, &mut index, &["当前连接", "连接历史"], 82.);
             self.archived = index == 1;
-            search_box(ui, p, &mut self.query, "搜索应用、目标、节点、规则", 240.);
+            search_box(
+                ui,
+                p,
+                &mut self.query,
+                "搜索应用、目标、节点、规则",
+                search_w,
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 pill_badge(ui, p.surface_alt, p.sub, &format!("{} 条连接", rows.len()));
             });
         });
 
+        // Row 2 (only in 连接历史): compact 32px period picker + inline right caption.
         if self.archived {
-            ui.add_space(4.);
-            self.range_picker(ui, p);
-            if self.cfg.days[5] == 0 {
-                ui.add_space(2.);
-                Frame::new()
-                    .fill(p.blue.gamma_multiply(if p.dark { 0.14 } else { 0.08 }))
-                    .stroke(Stroke::new(1., p.blue.gamma_multiply(0.25)))
-                    .corner_radius(9)
-                    .inner_margin(Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("连接历史默认不保存，开启后可按日回溯历史连接。")
-                                    .font(font_regular(13.))
-                                    .color(p.text),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if secondary_button(ui, p, "前往开启 ›").clicked() {
-                                    goto_data_settings = true;
-                                }
-                            });
-                        });
-                    });
-            } else {
-                ui.label(
-                    RichText::new("显示最近 1000 条历史记录，流量按观测日统计。")
-                        .font(font_regular(12.5))
-                        .color(p.muted),
+            let show_date = ui.available_width() >= 720.;
+            toolbar_row(ui, |ui| {
+                segment_soft(
+                    ui,
+                    p,
+                    &mut self.period,
+                    &["今日", "本周", "本月", "全部", "自定义"],
+                    56.,
                 );
+                if show_date && let Some(dates) = self.period_caption() {
+                    ui.label(RichText::new(dates).font(font_regular(12.5)).color(p.sub));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.cfg.days[5] != 0 {
+                        ui.label(
+                            RichText::new("最近 1000 条 · 按观测日统计")
+                                .font(font_regular(12.))
+                                .color(p.muted),
+                        );
+                    } else if !rows.is_empty()
+                        && secondary_button(ui, p, "开启连接历史 ›").clicked()
+                    {
+                        goto_data_settings = true;
+                    }
+                });
+            });
+            self.custom_date_row(ui, p);
+        }
+
+        if rows.is_empty() {
+            ui.add_space(4.);
+            card(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if self.archived && self.cfg.days[5] == 0 && self.query.is_empty() {
+                    empty_state(
+                        ui,
+                        p,
+                        "连接历史明细默认未开启",
+                        "开启后将按观测日记录单条连接，方便回溯排查历史访问",
+                    );
+                    ui.vertical_centered(|ui| {
+                        if secondary_button(ui, p, "前往数据管理开启 ›").clicked() {
+                            goto_data_settings = true;
+                        }
+                    });
+                    ui.add_space(10.);
+                } else {
+                    empty_state(
+                        ui,
+                        p,
+                        if !self.query.is_empty() {
+                            "没有匹配的连接"
+                        } else if self.archived {
+                            "所选日期没有连接记录"
+                        } else {
+                            "暂无活动连接"
+                        },
+                        if !self.query.is_empty() {
+                            "尝试清空或调整搜索关键词"
+                        } else if self.archived {
+                            "请尝试切换其他时间范围"
+                        } else {
+                            "发起网络请求后将实时显示在这里"
+                        },
+                    );
+                }
+            });
+            if goto_data_settings {
+                self.nav(7);
+                self.selected_set = 5;
             }
+            return;
         }
         if goto_data_settings {
             self.nav(7);
@@ -592,45 +674,19 @@ impl App {
             return;
         }
 
-        if rows.is_empty() {
-            ui.add_space(10.);
-            card(p).show(ui, |ui| {
-                empty_state(
-                    ui,
-                    p,
-                    if !self.query.is_empty() {
-                        "没有匹配的连接"
-                    } else if self.archived {
-                        "所选日期没有连接记录"
-                    } else {
-                        "暂无活动连接"
-                    },
-                    if !self.query.is_empty() {
-                        "尝试清空或调整搜索关键词"
-                    } else if self.archived {
-                        "请尝试切换其他时间范围"
-                    } else {
-                        "发起网络请求后将实时显示在这里"
-                    },
-                );
-            });
-            return;
-        }
-
         if let Some(id) = &self.expanded
             && let Some(r) = rows.iter().find(|v| &v.id == id)
         {
-            ui.add_space(4.);
             let mut close_detail = false;
             card(p)
-                .inner_margin(Margin::symmetric(16, 13))
+                .inner_margin(Margin::symmetric(16, 12))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 7.;
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!("{}   →   {}", r.app, r.host))
-                                .font(font_semibold(15.))
+                                .font(font_semibold(14.5))
                                 .color(p.text),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -648,7 +704,7 @@ impl App {
                         }
                     });
                     let t = if self.archived { r.seen } else { now() };
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
                                 "开始  {}    ·    时长  {} 秒",
@@ -688,26 +744,27 @@ impl App {
             }
         }
 
-        ui.add_space(4.);
         let labels = if self.archived {
             ["应用", "目标", "代理节点", "下载", "上传", "合计"]
         } else {
             ["应用", "目标", "节点", "↓ 下载", "↑ 上传", "累计"]
         };
         let widths = if ui.available_width() < 740. {
-            [0.17, 0.38, 0.54, 0.70, 0.86, 1.]
+            [0.18, 0.42, 0.58, 0.72, 0.86, 1.]
         } else {
-            [0.18, 0.43, 0.60, 0.74, 0.88, 1.]
+            [0.18, 0.47, 0.65, 0.77, 0.89, 1.]
         };
 
         table_frame(p).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
-            line(ui, p, &labels, &widths, RowKind::Header);
+            line(ui, p, &labels, &widths, RowKind::Header, false);
+            let total_rows = rows.len();
             ScrollArea::vertical()
                 .id_salt(("connections", self.scope, self.archived))
                 .auto_shrink([false, false])
-                .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
-                    for r in &rows[range] {
+                .show_rows(ui, ROW_HEIGHT, total_rows, |ui, range| {
+                    for (offset, r) in rows[range.clone()].iter().enumerate() {
+                        let is_last = range.start + offset + 1 == total_rows;
                         let a = if self.archived {
                             bytes(r.counter.down)
                         } else {
@@ -720,16 +777,27 @@ impl App {
                         };
                         let active_down = !self.archived && r.rate.down > 0;
                         let active_up = !self.archived && r.rate.up > 0;
+                        let app_label = display_app_name(&r.app);
                         let result = line(
                             ui,
                             p,
-                            &[&r.app, &r.host, &r.node, &a, &b, &bytes(r.counter.total())],
+                            &[
+                                app_label,
+                                &r.host,
+                                &r.node,
+                                &a,
+                                &b,
+                                &bytes(r.counter.total()),
+                            ],
                             &widths,
                             RowKind::Connection {
                                 selected: self.expanded.as_ref() == Some(&r.id),
                                 active_down,
                                 active_up,
+                                idle_down: !self.archived && r.rate.down == 0,
+                                idle_up: !self.archived && r.rate.up == 0,
                             },
+                            is_last,
                         );
                         if result
                             .on_hover_ui(|ui| {
@@ -759,8 +827,8 @@ impl App {
     }
 
     fn ranking(&mut self, ui: &mut Ui, p: Palette) {
-        self.range_picker(ui, p);
         let hist = self.page == 5;
+        let avail_w = ui.available_width();
 
         if !self.related.is_empty() || !self.domain.is_empty() {
             let title = if !self.related.is_empty() {
@@ -776,8 +844,7 @@ impl App {
             } else {
                 format!("{}  ·  子域名明细", self.domain)
             };
-            ui.add_space(2.);
-            ui.horizontal(|ui| {
+            toolbar_row(ui, |ui| {
                 if secondary_button(ui, p, "‹  返回").clicked() {
                     if !self.related.is_empty() {
                         self.related.clear()
@@ -788,56 +855,54 @@ impl App {
                     self.dirty = true;
                 }
                 ui.add_space(4.);
-                ui.add(Label::new(rich(&title, 15.5)).truncate())
+                ui.add(Label::new(rich(&title, 15.)).truncate())
                     .on_hover_text(title);
             });
         }
 
-        if hist {
-            ui.add_space(2.);
-            ui.horizontal_wrapped(|ui| {
-                segment_soft(ui, p, &mut self.granularity, &["按日", "按周", "按月"], 64.);
-                ui.label(
-                    RichText::new("仅汇总有采样记录的日期")
-                        .font(font_regular(12.5))
-                        .color(p.muted),
-                );
-            });
-            if self.range().is_some() && !self.report.is_empty() {
-                ui.add_space(4.);
-                card(p)
-                    .inner_margin(Margin::symmetric(16, 12))
-                    .show(ui, |ui| {
-                        history_bars(ui, p, &self.report);
-                    });
+        // Unified single-row 32px toolbar: period switcher on left, granularity or search + chip on right.
+        let show_sites_chip =
+            !hist && self.page == 3 && self.domain.is_empty() && self.related.is_empty();
+        let search_w = if avail_w < 720. { 176. } else { 215. };
+        let show_inline_date = avail_w >= if show_sites_chip { 820. } else { 710. };
+        let search_hint = match self.page {
+            2 if self.related.is_empty() => "搜索应用名",
+            3 if !self.related.is_empty() => "搜索应用名",
+            4 => "搜索代理节点",
+            _ => "搜索域名或 IP",
+        };
+
+        toolbar_row(ui, |ui| {
+            segment_soft(
+                ui,
+                p,
+                &mut self.period,
+                &["今日", "本周", "本月", "全部", "自定义"],
+                56.,
+            );
+            if show_inline_date && let Some(dates) = self.period_caption() {
+                ui.label(RichText::new(dates).font(font_regular(12.5)).color(p.sub));
             }
-        } else {
-            ui.add_space(2.);
-            ui.horizontal_wrapped(|ui| {
-                search_box(ui, p, &mut self.query, "搜索名称", 220.);
-                if self.page == 3 && self.domain.is_empty() && self.related.is_empty() {
-                    ui.add_space(6.);
-                    toggle_switch(ui, p, &mut self.group);
-                    ui.label(
-                        RichText::new("合并主域名")
-                            .font(font_medium(13.))
-                            .color(p.text),
-                    );
-                }
-                if self.related.is_empty() && self.page != 4 {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(match self.page {
-                                2 => "点击任意应用查看访问的网站",
-                                _ if self.group && self.domain.is_empty() => "点击主域名展开子域名",
-                                _ => "点击网站反查访问它的应用",
-                            })
-                            .font(font_regular(12.5))
-                            .color(p.muted),
-                        );
-                    });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if hist {
+                    segment_soft(ui, p, &mut self.granularity, &["按日", "按周", "按月"], 54.);
+                } else {
+                    search_box(ui, p, &mut self.query, search_hint, search_w);
+                    if show_sites_chip {
+                        chip_toggle(ui, p, &mut self.group, "合并主域名");
+                    }
                 }
             });
+        });
+
+        self.custom_date_row(ui, p);
+
+        if hist && self.range().is_some() && !self.report.is_empty() {
+            card(p)
+                .inner_margin(Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    history_bars(ui, p, &self.report);
+                });
         }
 
         if !self.related.is_empty() {
@@ -860,7 +925,6 @@ impl App {
         }
 
         if self.report.is_empty() || self.range().is_none() {
-            ui.add_space(8.);
             card(p).show(ui, |ui| {
                 empty_state(
                     ui,
@@ -879,7 +943,6 @@ impl App {
             .filter(|v| hist || q.is_empty() || v.0.to_lowercase().contains(&q))
             .collect();
         if rows.is_empty() {
-            ui.add_space(8.);
             card(p).show(ui, |ui| {
                 empty_state(ui, p, "没有匹配的记录", "尝试调整搜索关键词");
             });
@@ -890,36 +953,56 @@ impl App {
         for r in &rows {
             sum += r.1;
         }
-        ui.add_space(4.);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!("合计  {}", bytes(sum.total())))
-                    .font(font_semibold(15.))
-                    .color(p.text),
-            );
-            pill_badge(
-                ui,
-                p.blue.gamma_multiply(if p.dark { 0.16 } else { 0.10 }),
-                p.blue,
-                &format!("↓ {}", bytes(sum.down)),
-            );
-            pill_badge(
-                ui,
-                p.green.gamma_multiply(if p.dark { 0.16 } else { 0.10 }),
-                p.green,
-                &format!("↑ {}", bytes(sum.up)),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("共 {} 项", rows.len()))
-                        .font(font_regular(12.5))
-                        .color(p.sub),
-                );
-            });
-        });
 
-        ui.add_space(4.);
-        let cols = [0.34, 0.50, 0.66, 0.82, 1.];
+        // Compact 26px summary strip integrating totals, direction badges, hint and item count.
+        let hint_text = if !hist && self.related.is_empty() && self.page != 4 {
+            match self.page {
+                2 => "点击应用查看网站",
+                _ if self.group && self.domain.is_empty() => "点击主域名展开明细",
+                _ => "点击网站反查应用",
+            }
+        } else {
+            ""
+        };
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 26.),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_height(26.);
+                ui.label(RichText::new("合计").font(font_regular(13.)).color(p.sub));
+                ui.label(
+                    RichText::new(bytes(sum.total()))
+                        .font(font_semibold(15.))
+                        .color(p.text),
+                );
+                pill_badge(
+                    ui,
+                    p.blue.gamma_multiply(if p.dark { 0.16 } else { 0.10 }),
+                    p.blue,
+                    &format!("↓ {}", bytes(sum.down)),
+                );
+                pill_badge(
+                    ui,
+                    p.green.gamma_multiply(if p.dark { 0.16 } else { 0.10 }),
+                    p.green,
+                    &format!("↑ {}", bytes(sum.up)),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let meta = if hint_text.is_empty() {
+                        format!("共 {} 项", rows.len())
+                    } else {
+                        format!("{hint_text}  ·  共 {} 项", rows.len())
+                    };
+                    ui.label(RichText::new(meta).font(font_regular(12.5)).color(p.muted));
+                });
+            },
+        );
+
+        let cols = if hist {
+            [0.24, 0.43, 0.61, 0.78, 1.]
+        } else {
+            [0.38, 0.53, 0.68, 0.82, 1.]
+        };
         let first = match self.page {
             2 if self.related.is_empty() => "应用",
             3 if !self.related.is_empty() => "应用",
@@ -927,10 +1010,12 @@ impl App {
             5 => "时间",
             _ => "目标",
         };
+        let is_app_col = first == "应用";
         let clickable = self.related.is_empty() && matches!(self.page, 2 | 3);
         let mut select = None;
-
         let max_total = rows.iter().map(|r| r.1.total()).max().unwrap_or(1).max(1);
+        let total_rows = rows.len();
+
         table_frame(p).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
             line(
@@ -939,6 +1024,7 @@ impl App {
                 &[first, "下载", "上传", "合计", "占比"],
                 &cols,
                 RowKind::Header,
+                false,
             );
             ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -950,16 +1036,22 @@ impl App {
                     &self.domain,
                     self.group,
                 ))
-                .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
-                    for (name, f) in &rows[range] {
+                .show_rows(ui, ROW_HEIGHT, total_rows, |ui, range| {
+                    for (offset, (name, f)) in rows[range.clone()].iter().enumerate() {
+                        let is_last = range.start + offset + 1 == total_rows;
                         let ratio = f.total() as f64 / sum.total().max(1) as f64;
                         let bar_ratio = f.total() as f32 / max_total as f32;
                         let share = format!("{:.1}%", ratio * 100.);
+                        let label = if is_app_col {
+                            display_app_name(name)
+                        } else {
+                            name.as_str()
+                        };
                         let rsp = line(
                             ui,
                             p,
                             &[
-                                name,
+                                label,
                                 &bytes(f.down),
                                 &bytes(f.up),
                                 &bytes(f.total()),
@@ -971,6 +1063,7 @@ impl App {
                                 badge: (!hist).then_some(first == "目标"),
                                 clickable,
                             },
+                            is_last,
                         );
                         if rsp.on_hover_text(name.as_str()).clicked() {
                             select = Some(name.clone());
@@ -1012,7 +1105,7 @@ impl App {
             );
         }
         if subs.is_empty() {
-            ui.add_space(10.);
+            ui.add_space(8.);
             card(p).show(ui, |ui| {
                 empty_state(
                     ui,
@@ -1024,7 +1117,7 @@ impl App {
             return;
         }
 
-        ui.add_space(6.);
+        ui.add_space(4.);
         ScrollArea::vertical()
             .id_salt("subscriptions")
             .auto_shrink([false, false])
@@ -1034,7 +1127,7 @@ impl App {
                 for sub in &subs {
                     ui.push_id(&sub.uid, |ui| {
                         let outline = if sub.active {
-                            Stroke::new(1.5, p.blue.gamma_multiply(0.75))
+                            Stroke::new(1.3, p.blue.gamma_multiply(0.75))
                         } else {
                             Stroke::new(1., p.edge)
                         };
@@ -1045,7 +1138,6 @@ impl App {
                                 ui.set_width(ui.available_width());
                                 ui.spacing_mut().item_spacing.y = 12.;
 
-                                // Header row
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(&sub.name)
@@ -1067,7 +1159,6 @@ impl App {
                                     });
                                 });
 
-                                // Usage bar & stats
                                 if let Some(left_bytes) = sub.left() {
                                     let ratio = (sub.used as f32 / sub.total as f32).clamp(0., 1.);
                                     let bar_c = if ratio >= 0.95 {
@@ -1083,27 +1174,25 @@ impl App {
                                             ("剩余流量", bytes(left_bytes)),
                                             ("总配额", bytes(sub.total)),
                                         ] {
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 2.;
-                                                ui.label(
-                                                    RichText::new(label)
-                                                        .font(font_regular(12.))
-                                                        .color(p.sub),
-                                                );
-                                                ui.label(
-                                                    RichText::new(val)
-                                                        .font(font_semibold(16.))
-                                                        .color(p.text),
-                                                );
+                                            ui.allocate_ui(vec2(138., 42.), |ui| {
+                                                ui.set_min_width(134.);
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 3.;
+                                                    ui.label(
+                                                        RichText::new(label)
+                                                            .font(font_regular(12.))
+                                                            .color(p.sub),
+                                                    );
+                                                    metric_inline(ui, &val, 16.5, p);
+                                                });
                                             });
-                                            ui.add_space(26.);
                                         }
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
                                                 ui.label(
                                                     RichText::new(format!("{:.1}%", ratio * 100.))
-                                                        .font(font_bold(19.))
+                                                        .font(font_bold(20.))
                                                         .color(bar_c),
                                                 );
                                             },
@@ -1124,8 +1213,8 @@ impl App {
 
                                 row_divider(ui, p);
 
-                                // Footer metadata row
-                                ui.horizontal_wrapped(|ui| {
+                                // Strictly center-aligned single-row footer matching ComboBox height.
+                                toolbar_row(ui, |ui| {
                                     ui.label(
                                         RichText::new("到期日期")
                                             .font(font_regular(13.))
@@ -1224,6 +1313,8 @@ enum RowKind {
         selected: bool,
         active_down: bool,
         active_up: bool,
+        idle_down: bool,
+        idle_up: bool,
     },
     Rank {
         ratio: f32,
@@ -1232,7 +1323,14 @@ enum RowKind {
     },
 }
 
-fn line(ui: &mut Ui, p: Palette, labels: &[&str], ends: &[f32], kind: RowKind) -> Response {
+fn line(
+    ui: &mut Ui,
+    p: Palette,
+    labels: &[&str],
+    ends: &[f32],
+    kind: RowKind,
+    is_last: bool,
+) -> Response {
     let heading = matches!(kind, RowKind::Header);
     let clickable = matches!(
         kind,
@@ -1255,11 +1353,12 @@ fn line(ui: &mut Ui, p: Palette, labels: &[&str], ends: &[f32], kind: RowKind) -
     }
 
     let selected = matches!(kind, RowKind::Connection { selected: true, .. });
+    let hovered = rsp.hovered() || rsp.has_focus();
     let fill = if selected {
         p.selected
     } else if heading {
         p.surface_alt
-    } else if rsp.hovered() || rsp.has_focus() {
+    } else if hovered {
         p.surface_alt.gamma_multiply(0.75)
     } else {
         Color32::TRANSPARENT
@@ -1274,6 +1373,13 @@ fn line(ui: &mut Ui, p: Palette, labels: &[&str], ends: &[f32], kind: RowKind) -
                 sw: 0,
                 se: 0,
             }
+        } else if is_last {
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 11,
+                se: 11,
+            }
         } else {
             CornerRadius::ZERO
         };
@@ -1286,18 +1392,29 @@ fn line(ui: &mut Ui, p: Palette, labels: &[&str], ends: &[f32], kind: RowKind) -
             p.blue,
         );
     }
-    painter.hline(
-        r.x_range(),
-        r.bottom(),
-        Stroke::new(1., if heading { p.edge } else { p.edge_subtle }),
-    );
+    if !is_last {
+        painter.hline(
+            r.x_range(),
+            r.bottom(),
+            Stroke::new(1., if heading { p.edge } else { p.edge_subtle }),
+        );
+    }
 
     let numeric = if ends.len() == 6 { 3 } else { 1 };
+    let show_chevron = matches!(
+        kind,
+        RowKind::Rank {
+            clickable: true,
+            ..
+        }
+    );
     let mut begin = 0.;
     for (i, (s, end)) in labels.iter().zip(ends).enumerate() {
+        let pad_l = if i == 0 { 16. } else { 10. };
+        let pad_r = if i + 1 == ends.len() { 16. } else { 10. };
         let mut cell = Rect::from_min_max(
-            pos2(r.left() + begin * r.width() + 12., r.top()),
-            pos2(r.left() + end * r.width() - 12., r.bottom()),
+            pos2(r.left() + begin * r.width() + pad_l, r.top()),
+            pos2(r.left() + end * r.width() - pad_r, r.bottom()),
         );
         let color = if heading {
             match i {
@@ -1308,6 +1425,8 @@ fn line(ui: &mut Ui, p: Palette, labels: &[&str], ends: &[f32], kind: RowKind) -
         } else if let RowKind::Connection {
             active_down,
             active_up,
+            idle_down,
+            idle_up,
             ..
         } = kind
         {
@@ -1315,6 +1434,8 @@ fn line(ui: &mut Ui, p: Palette, labels: &[&str], ends: &[f32], kind: RowKind) -
                 p.blue
             } else if i == numeric + 1 && active_up {
                 p.green
+            } else if (i == numeric && idle_down) || (i == numeric + 1 && idle_up) {
+                p.muted
             } else if i == ends.len() - 1 {
                 p.text
             } else if i >= numeric {
@@ -1329,17 +1450,31 @@ fn line(ui: &mut Ui, p: Palette, labels: &[&str], ends: &[f32], kind: RowKind) -
         };
 
         if i >= numeric {
-            if i == ends.len() - 1
-                && let RowKind::Rank { ratio, .. } = kind
-            {
-                let bar_w = (cell.width() - 56.).max(1.);
-                if bar_w > 12. {
-                    progress(
+            let mut text_right = cell.right();
+            if i == ends.len() - 1 {
+                if show_chevron {
+                    right_font(
                         painter,
-                        Rect::from_min_size(cell.left_center() - vec2(0., 2.5), vec2(bar_w, 5.)),
-                        ratio,
-                        p,
+                        pos2(text_right, cell.center().y),
+                        "›",
+                        font_semibold(14.),
+                        if hovered { p.blue } else { p.muted },
                     );
+                    text_right -= 12.;
+                }
+                if let RowKind::Rank { ratio, .. } = kind {
+                    let bar_w = (text_right - cell.left() - 52.).max(1.);
+                    if bar_w > 12. {
+                        progress(
+                            painter,
+                            Rect::from_min_size(
+                                cell.left_center() - vec2(0., 2.5),
+                                vec2(bar_w, 5.),
+                            ),
+                            ratio,
+                            p,
+                        );
+                    }
                 }
             }
             let font_size = if heading || cell.width() < 80. {
@@ -1347,26 +1482,48 @@ fn line(ui: &mut Ui, p: Palette, labels: &[&str], ends: &[f32], kind: RowKind) -
             } else {
                 13.5
             };
-            let fid = if heading || i == ends.len() - 1 || (ends.len() == 5 && i == 3) {
-                font_medium(font_size)
-            } else {
-                font_regular(font_size)
-            };
+            let is_active_speed = matches!(
+                kind,
+                RowKind::Connection {
+                    active_down: true,
+                    ..
+                } if i == numeric
+            ) || matches!(
+                kind,
+                RowKind::Connection {
+                    active_up: true,
+                    ..
+                } if i == numeric + 1
+            );
+            let fid =
+                if heading || is_active_speed || i == ends.len() - 1 || (ends.len() == 5 && i == 3)
+                {
+                    font_medium(font_size)
+                } else {
+                    font_regular(font_size)
+                };
             right_font(
                 &painter.with_clip_rect(cell.intersect(ui.clip_rect())),
-                cell.right_center(),
+                pos2(text_right, cell.center().y),
                 s,
                 fid,
                 color,
             );
         } else {
-            if i == 0
-                && let RowKind::Rank {
-                    badge: Some(site), ..
-                } = kind
-            {
-                badge(ui, cell.left_center() + vec2(13., 0.), s, site);
-                cell.min.x += 36.;
+            if i == 0 {
+                match kind {
+                    RowKind::Rank {
+                        badge: Some(site), ..
+                    } => {
+                        badge(ui, cell.left_center() + vec2(13., 0.), s, site);
+                        cell.min.x += 36.;
+                    }
+                    RowKind::Connection { .. } => {
+                        badge(ui, cell.left_center() + vec2(12., 0.), s, false);
+                        cell.min.x += 34.;
+                    }
+                    _ => {}
+                }
             }
             let fid = if heading {
                 font_medium(12.5)
@@ -1602,10 +1759,12 @@ fn settings_auto_save_and_retention_confirmation() {
     let mut next = app.edit.clone();
     next.theme = 2;
     next.background = false;
+    next.float_pos = Some([1200, 48]);
     assert!(app.apply_config(Some(&ctx), next, None, "已自动保存"));
     assert_eq!(app.cfg.theme, 2);
     assert!(!app.cfg.background);
-    assert_eq!(app.db.load().unwrap().theme, 2);
+    assert_eq!(app.cfg.float_pos, Some([1200, 48]));
+    assert_eq!(app.db.load().unwrap().float_pos, Some([1200, 48]));
     assert!(app.saved_at.is_some());
 
     // 2. Valid endpoint commits and persists cleanly.
@@ -1628,4 +1787,6 @@ fn settings_auto_save_and_retention_confirmation() {
     assert_eq!(app.confirm, Some(6));
     assert_eq!(app.pending_days, Some(shortened));
     assert_eq!(app.cfg.days[2], 90);
+    assert_eq!(display_app_name("Chrome.exe"), "Chrome");
+    assert_eq!(display_app_name("未知应用"), "未知应用");
 }
