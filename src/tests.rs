@@ -23,6 +23,7 @@ fn example() -> FrameData {
         vec![raw("1", "node", 40), raw("2", "DIRECT", 60)],
         &mut data,
     );
+    data.rates = [None, Some(data.totals[1]), Some(data.totals[2])];
     data
 }
 fn day() -> NaiveDate {
@@ -78,6 +79,7 @@ fn ip_and_public_suffix() {
     let mut owners = Owners {
         map: Default::default(),
         names: Default::default(),
+        addresses: Default::default(),
     };
     let m = Metadata {
         network: "udp".into(),
@@ -222,4 +224,56 @@ fn local_config_encryption() {
     assert_eq!(db.secret().unwrap(), "fixture");
     db.save(&cfg, Some(""), day()).unwrap();
     assert_eq!(db.secret().unwrap(), "");
+}
+
+#[test]
+fn write_retry_is_atomic_and_not_counted_twice() {
+    let mut db = memory();
+    let mut pending = Pending::default();
+    let cfg = Config::default();
+    for t in [120, 121, 122, 123, 124] {
+        pending.add(&example(), day(), t, &cfg, t == 120);
+    }
+    db.0.execute_batch("CREATE TEMP TRIGGER fail_minutes BEFORE INSERT ON minutes BEGIN SELECT RAISE(ABORT,'busy'); END;").unwrap();
+    assert!(pending.flush(&mut db).is_err());
+    assert_eq!(db.counts().unwrap(), [0; 6]);
+    assert_eq!(pending.samples, 5);
+    db.0.execute_batch("DROP TRIGGER fail_minutes").unwrap();
+    pending.flush(&mut db).unwrap();
+    pending.flush(&mut db).unwrap();
+    assert_eq!(db.usage(1, 0, day(), day(), "").unwrap()[0].1.total(), 300);
+    assert_eq!(db.usage(2, 0, day(), day(), "").unwrap()[0].1.total(), 450);
+    assert_eq!(db.trend(1, 0).unwrap()[0].1.total(), 60);
+    assert_eq!(pending.samples, 0);
+}
+#[test]
+fn catch_up_bytes_do_not_become_a_speed_spike() {
+    let mut db = memory();
+    let mut sample = example();
+    sample.rates[1] = None;
+    let cfg = Config::default();
+    db.record(&sample, day(), 120, &cfg, true).unwrap();
+    assert!(db.trend(1, 0).unwrap().is_empty());
+    sample.rates[1] = Some(Flow { down: 20, up: 10 });
+    db.record(&sample, day(), 122, &cfg, false).unwrap();
+    assert_eq!(db.usage(1, 0, day(), day(), "").unwrap()[0].1.total(), 120);
+    assert_eq!(db.trend(1, 0).unwrap()[0].1.total(), 30);
+}
+#[test]
+fn batch_keeps_days_scopes_and_minutes_separate() {
+    let mut db = memory();
+    let mut batch = Pending::default();
+    let cfg = Config::default();
+    let next = day() + Duration::days(1);
+    batch.add(&example(), day(), 119, &cfg, true);
+    batch.add(&example(), next, 120, &cfg, true);
+    batch.flush(&mut db).unwrap();
+    assert_eq!(db.usage(1, 0, day(), next, "").unwrap().len(), 2);
+    assert_eq!(db.trend(1, 0).unwrap().len(), 2);
+    assert_eq!(
+        db.usage(1, 1, next, next, "Browser.exe").unwrap()[0]
+            .1
+            .total(),
+        60
+    );
 }

@@ -1,6 +1,6 @@
 [package]
 name = "clashflux"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.96"
 description = "Windows desktop traffic monitor for Clash Verge and Mihomo"

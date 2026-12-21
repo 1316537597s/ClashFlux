@@ -31,25 +31,37 @@ fn run() -> anyhow::Result<()> {
     let path = dir.join("clashflux.sqlite");
     let db = store::Db::open(&path)?;
     let cfg = db.load()?;
-    let opts = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1180., 754.])
-            .with_min_inner_size([834., 575.])
-            .with_icon(eframe::egui::IconData {
-                rgba: desktop::logo(64),
-                width: 64,
-                height: 64,
+    let wake = engine::Wake::new();
+    let mut app = app::App::new(path, db, cfg, wake.clone())?;
+    while app.wait_for_window() {
+        let opts = eframe::NativeOptions {
+            viewport: eframe::egui::ViewportBuilder::default()
+                .with_inner_size([1180., 754.])
+                .with_min_inner_size([834., 575.])
+                .with_icon(eframe::egui::IconData {
+                    rgba: desktop::logo(64),
+                    width: 64,
+                    height: 64,
+                }),
+            run_and_return: true,
+            centered: true,
+            ..Default::default()
+        };
+        eframe::run_native(
+            "ClashFlux",
+            opts,
+            Box::new(|cc| {
+                wake.attach(Some(cc.egui_ctx.clone()));
+                Ok(Box::new(app.open(&cc.egui_ctx)))
             }),
-        centered: true,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "ClashFlux",
-        opts,
-        Box::new(move |cc| Ok(Box::new(app::App::new(&cc.egui_ctx, path, db, cfg)))),
-    )
-    .map_err(|e| anyhow::anyhow!("{}", e))?;
-    Ok(())
+        )
+        .map_err(|e| anyhow::anyhow!("{}", e))?;
+        wake.attach(None);
+        if !app.release_window() {
+            break;
+        }
+    }
+    app.finish()
 }
 fn main() {
     if let Err(e) = run() {

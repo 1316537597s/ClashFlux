@@ -4,6 +4,8 @@ pub struct Adapter {
     pub hardware: bool,
     pub route: bool,
     pub value: Flow,
+    #[cfg(windows)]
+    pub index: u32,
 }
 
 #[cfg(windows)]
@@ -51,6 +53,7 @@ mod win {
                     continue;
                 }
                 result.push(Adapter {
+                    index: row.InterfaceIndex,
                     name: decode(&row.Alias),
                     route: gateways.contains(&row.InterfaceIndex),
                     hardware: row.InterfaceAndOperStatusFlags._bitfield & 1 != 0,
@@ -64,10 +67,29 @@ mod win {
         }
         result
     }
+    pub fn counters(index: u32, name: &str) -> Option<Flow> {
+        let mut row = MIB_IF_ROW2 {
+            InterfaceIndex: index,
+            ..Default::default()
+        };
+        // Windows can reuse an index after disconnection. Check the alias before
+        // accepting the counters so a different interface cannot inherit a baseline.
+        if unsafe { GetIfEntry2(&mut row) } != 0
+            || row.OperStatus != 1
+            || decode(&row.Alias) != name
+        {
+            return None;
+        }
+        Some(Flow {
+            down: row.InOctets,
+            up: row.OutOctets,
+        })
+    }
     pub fn owners() -> Owners {
         let mut out = Owners {
             map: Default::default(),
             names: Default::default(),
+            addresses: Default::default(),
         };
         // OWNER_PID rows for both address families are 32-bit aligned. The leading DWORD is the row count.
         unsafe {
@@ -114,6 +136,7 @@ mod win {
                                     let ip: std::net::IpAddr = $ip(r);
                                     let p = u16::from_be(r.dwLocalPort as u16);
                                     if p != 0 && r.dwOwningPid != 0 {
+                                        out.addresses.insert(ip);
                                         out.map
                                             .entry((udp, ip, p))
                                             .or_default()
@@ -239,6 +262,7 @@ pub fn owners() -> Owners {
     Owners {
         map: Default::default(),
         names: Default::default(),
+        addresses: Default::default(),
     }
 }
 #[cfg(not(windows))]

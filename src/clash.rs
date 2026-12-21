@@ -132,6 +132,13 @@ pub fn discover(endpoint: &str, secret: &str) -> Result<Controller> {
     Ok(Controller::Http(address("127.0.0.1:9090")?, String::new()))
 }
 impl Controller {
+    pub fn source(&self) -> PathBuf {
+        match self {
+            Self::Http(addr, _) => addr.to_string().into(),
+            #[cfg(windows)]
+            Self::Pipe(path) => path.clone(),
+        }
+    }
     pub fn name(&self) -> &'static str {
         match self {
             Self::Http(..) => "本机 HTTP",

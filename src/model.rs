@@ -204,6 +204,7 @@ pub struct Tracker {
     previous: HashMap<String, (Flow, String)>,
     last_ok: Option<std::time::Instant>,
     previous_adapter: Option<(String, Flow, std::time::Instant)>,
+    retry_lookup: Option<std::time::Instant>,
 }
 impl Tracker {
     pub fn reset_clash(&mut self) {
@@ -230,6 +231,10 @@ impl Tracker {
             .map(|t| at.duration_since(t).as_secs_f64().max(0.01));
         let mut next = HashMap::new();
         let mut owners = None;
+        let retry = self.retry_lookup.is_none_or(|due| at >= due);
+        if retry {
+            self.retry_lookup = Some(at + std::time::Duration::from_secs(10));
+        }
         for r in raw {
             if r.id.is_empty() || next.contains_key(&r.id) {
                 continue;
@@ -275,6 +280,14 @@ impl Tracker {
                     .filter(|v| *v != UNKNOWN)
                     .cloned()
                     .or_else(|| {
+                        if (!retry && old.is_some())
+                            || port(&meta.source_port) == 0
+                            || meta.source.as_deref()?.parse::<std::net::IpAddr>().is_err()
+                            || !(meta.network.eq_ignore_ascii_case("tcp")
+                                || meta.network.eq_ignore_ascii_case("udp"))
+                        {
+                            return None;
+                        }
                         owners
                             .get_or_insert_with(crate::platform::owners)
                             .lookup(&meta)
@@ -396,6 +409,7 @@ pub fn alert_keyset(
 pub struct Owners {
     pub map: HashMap<(bool, std::net::IpAddr, u16), HashSet<u32>>,
     pub names: HashMap<u32, String>,
+    pub addresses: HashSet<std::net::IpAddr>,
 }
 impl Owners {
     pub fn lookup(&self, m: &Metadata) -> Option<String> {
@@ -406,7 +420,7 @@ impl Owners {
         }
         let p = port(&m.source_port);
         let ids = self.map.get(&(udp, addr, p)).or_else(|| {
-            if !udp || !(addr.is_loopback() || self.map.keys().any(|k| k.1 == addr)) {
+            if !udp || !(addr.is_loopback() || self.addresses.contains(&addr)) {
                 return None;
             }
             let any = if addr.is_ipv4() {

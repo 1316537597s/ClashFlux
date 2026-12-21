@@ -8,6 +8,7 @@ use crate::{
 use chrono::{Datelike, Local, NaiveDate};
 use eframe::egui::*;
 use std::path::PathBuf;
+mod overview;
 mod settings;
 
 const PAGES: [&str; 8] = [
@@ -20,17 +21,17 @@ const PAGES: [&str; 8] = [
     "我的订阅",
     "设置",
 ];
-const GLYPHS: [&str; 8] = [
-    "\u{E9D2}", "\u{E71B}", "\u{ECAA}", "\u{E774}", "\u{E968}", "\u{E81C}", "\u{E8A4}", "\u{E713}",
-];
 
 #[derive(Default)]
 struct Overview {
+    day: Option<NaiveDate>,
+    before_today: [Option<Flow>; 4],
     totals: [Option<Flow>; 4],
     proxy: [Option<Flow>; 4],
     apps: Ranking,
     sites: Ranking,
     points: Vec<(i64, Flow)>,
+    live_since: Option<i64>,
     first: String,
     last: String,
 }
@@ -66,12 +67,13 @@ pub struct App {
     dirty: bool,
     hidden: bool,
     quit: bool,
-    first: bool,
+    minimized: bool,
     error: String,
+    query_error: String,
     notice: String,
     shell_error: String,
     last_key: String,
-    logo: TextureHandle,
+    logo: Option<TextureHandle>,
 }
 fn theme(ctx: &Context, t: usize) {
     ctx.set_theme(match t {
@@ -85,27 +87,24 @@ fn sum_label(f: Option<Flow>) -> String {
         .unwrap_or_else(|| "当前周期无记录".into())
 }
 impl App {
-    pub fn new(ctx: &Context, path: PathBuf, db: Db, cfg: Config) -> Self {
-        let worker = Engine::start(ctx.clone(), path.clone(), cfg.clone());
-        let desktop = Desktop::start(ctx.clone());
-        Self::with_services(ctx, path, db, cfg, worker, desktop)
-    }
-    fn with_services(
-        ctx: &Context,
+    pub fn new(
         path: PathBuf,
         db: Db,
         cfg: Config,
-        worker: Engine,
-        desktop: Desktop,
-    ) -> Self {
-        fonts(ctx);
-        theme(ctx, cfg.theme);
+        wake: crate::engine::Wake,
+    ) -> anyhow::Result<Self> {
+        let worker = Engine::start(wake.clone(), path.clone(), cfg.clone())?;
+        let desktop = Desktop::start(wake);
+        Ok(Self::with_services(path, db, cfg, worker, desktop))
+    }
+    fn clear_records(&mut self, i: usize) -> anyhow::Result<()> {
+        let mut guard = self.worker.settings.lock().unwrap();
+        guard.2.flush(&mut self.db)?;
+        self.db.clear(i)
+    }
+    fn with_services(path: PathBuf, db: Db, cfg: Config, worker: Engine, desktop: Desktop) -> Self {
         let day = Local::now().date_naive();
-        let logo = ctx.load_texture(
-            "ClashFlux",
-            ColorImage::from_rgba_unmultiplied([128, 128], &crate::desktop::logo(128)),
-            TextureOptions::LINEAR,
-        );
+        let hidden = cfg!(windows) && cfg.hidden;
         Self {
             worker,
             desktop,
@@ -136,15 +135,52 @@ impl App {
             archive: vec![],
             counts: [0; 6],
             dirty: true,
-            hidden: false,
+            hidden,
             quit: false,
-            first: true,
+            minimized: false,
             error: String::new(),
+            query_error: String::new(),
             notice: String::new(),
             shell_error: String::new(),
             last_key: String::new(),
-            logo,
+            logo: None,
         }
+    }
+    pub fn wait_for_window(&mut self) -> bool {
+        while self.hidden && !self.quit {
+            self.tick(None);
+            if self.hidden && !self.quit {
+                std::thread::park_timeout(std::time::Duration::from_secs(2));
+            }
+        }
+        !self.quit
+    }
+    pub fn finish(&mut self) -> anyhow::Result<()> {
+        self.worker.stop();
+        self.worker.settings.lock().unwrap().2.flush(&mut self.db)
+    }
+    pub fn open(&mut self, ctx: &Context) -> Window<'_> {
+        if let Err(e) = self.worker.settings.lock().unwrap().2.flush(&mut self.db) {
+            self.error = e.to_string();
+        }
+        fonts(ctx);
+        theme(ctx, self.cfg.theme);
+        self.logo = Some(ctx.load_texture(
+            "ClashFlux",
+            ColorImage::from_rgba_unmultiplied([128, 128], &crate::desktop::logo(128)),
+            TextureOptions::LINEAR,
+        ));
+        self.dirty = true;
+        Window(self)
+    }
+    pub fn release_window(&mut self) -> bool {
+        self.logo = None;
+        self.minimized = false;
+        self.report = Vec::new();
+        self.archive = Vec::new();
+        self.cache = Overview::default();
+        self.dirty = true;
+        self.hidden && !self.quit
     }
     fn nav(&mut self, page: usize) {
         self.page = page;
@@ -172,38 +208,81 @@ impl App {
     }
     fn refresh(&mut self) -> anyhow::Result<()> {
         let day = Local::now().date_naive();
-        let daily = self.db.usage(1, 0, starts(day)[3], day, "")?;
-        self.cache.proxy = store::periods(&daily, day);
-        if self.page == 0 && !self.hidden {
-            let all = if self.scope == 1 {
-                daily
-            } else {
-                self.db.usage(self.scope, 0, starts(day)[3], day, "")?
-            };
-            self.cache.totals = store::periods(&all, day);
-            self.cache.first = all.last().map(|v| v.0.clone()).unwrap_or_default();
-            self.cache.last = all.first().map(|v| v.0.clone()).unwrap_or_default();
-            if self.scope != 0 {
-                self.cache.apps = self.db.usage(self.scope, 1, day, day, "")?;
-                self.cache.sites = merge_domains(self.db.usage(self.scope, 2, day, day, "")?);
+        let new_day = self.cache.day != Some(day);
+        let reload = self.dirty || new_day;
+        self.cache.day = Some(day);
+        let widgets_need_totals = (self.cfg.taskbar
+            && (self.cfg.bar.items[4] || self.cfg.bar.items[5]))
+            || (self.cfg.floating && (self.cfg.float.items[4] || self.cfg.float.items[5]));
+        let visible = !self.hidden && !self.minimized;
+        if widgets_need_totals && (reload || self.tick.is_multiple_of(5)) {
+            let daily = self.db.usage(1, 0, starts(day)[2], day, "")?;
+            self.cache.proxy = store::periods(&daily, day);
+        }
+        if !visible {
+            return Ok(());
+        }
+        if reload {
+            self.archive = Vec::new();
+            self.report = Vec::new();
+            self.cache.apps = Vec::new();
+            self.cache.sites = Vec::new();
+            self.cache.points = Vec::new();
+        }
+        if self.page == 0 {
+            if reload {
+                let prev =
+                    self.db
+                        .usage(self.scope, 0, starts(day)[3], day.pred_opt().unwrap(), "")?;
+                self.cache.before_today = store::periods(&prev, day);
+                self.cache.first = prev.last().map(|x| x.0.clone()).unwrap_or_default();
+                self.cache.last = prev.first().map(|x| x.0.clone()).unwrap_or_default();
+            }
+            self.cache.totals = self.cache.before_today;
+            if let Some((d, f)) = self.db.usage(self.scope, 0, day, day, "")?.pop() {
+                if self.cache.first.is_empty() {
+                    self.cache.first = d.clone()
+                }
+                self.cache.last = d;
+                for n in &mut self.cache.totals {
+                    *n.get_or_insert(Flow::default()) += f;
+                }
+            }
+            if self.scope != 0 && (reload || self.tick.is_multiple_of(5)) {
+                let mut apps = self.db.usage(self.scope, 1, day, day, "")?;
+                let mut sites = merge_domains(self.db.usage(self.scope, 2, day, day, "")?);
+                apps.truncate(4);
+                sites.truncate(4);
+                self.cache.apps = apps;
+                self.cache.sites = sites;
             }
             let from = now() - 60 * self.minutes;
-            let mut points = self.db.trend(self.scope, from)?;
-            let state = self.worker.state.lock().unwrap();
-            let live = state
-                .rates
-                .iter()
-                .filter(|v| v.0 >= from)
-                .filter_map(|v| Some((v.0, v.1[self.scope]?)))
-                .collect::<Vec<_>>();
-            if let Some(v) = live.first() {
-                points.retain(|x| x.0 < v.0)
+            let points = &mut self.cache.points;
+            if reload {
+                *points = self.db.trend(self.scope, from)?
             }
-            points.extend(live);
-            self.cache.points = points;
-        }
-        if self.hidden {
+            let state = self.worker.state.lock().unwrap();
+            // Remove the overlapping minute completely, including its partially recorded first seconds.
+            self.cache.live_since = state.rates.front().map(|s| s.0);
+            points.retain(|x| {
+                x.0 >= from && self.cache.live_since.is_none_or(|first| x.0 + 60 <= first)
+            });
+            points.extend(
+                state
+                    .rates
+                    .iter()
+                    .filter(|v| v.0 >= from)
+                    .filter_map(|v| Some((v.0, v.1[self.scope]?))),
+            );
             return Ok(());
+        }
+        if !reload {
+            let frequency = if self.page == 7 { 30 } else { 5 };
+            if !self.tick.is_multiple_of(frequency)
+                || self.range().is_some_and(|(_, end)| end < day)
+            {
+                return Ok(());
+            }
         }
         if self.page == 7 && self.selected_set == 5 {
             self.counts = self.db.counts()?
@@ -242,20 +321,23 @@ impl App {
         }
         Ok(())
     }
-    fn show_window(&mut self, ctx: &Context) {
+    fn show_window(&mut self, ctx: Option<&Context>) {
         self.hidden = false;
         self.dirty = true;
+        let Some(ctx) = ctx else { return };
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
-    fn tick(&mut self, ctx: &Context) {
+    fn tick(&mut self, ctx: Option<&Context>) {
         while let Ok(event) = self.desktop.events.try_recv() {
             match event {
                 Action::Show => self.show_window(ctx),
                 Action::Quit => {
                     self.quit = true;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    if let Some(ctx) = ctx {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
                 }
                 Action::Problem(e) => self.shell_error = e,
                 Action::Bar(_) | Action::Float(_) => {
@@ -274,18 +356,17 @@ impl App {
                 }
             }
         }
-        let requested = ctx.input(|i| i.viewport().close_requested());
-        if !self.quit
-            && cfg!(windows)
-            && ((requested && self.cfg.background) || (self.first && self.cfg.hidden))
-        {
-            if requested {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        if let Some(ctx) = ctx {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                self.hidden = !self.quit && cfg!(windows) && self.cfg.background;
+                return;
             }
-            self.hidden = true;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+            if self.minimized != minimized {
+                self.minimized = minimized;
+                self.dirty = true
+            }
         }
-        self.first = false;
         let tick = self.worker.state.lock().unwrap().tick;
         let key = format!(
             "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
@@ -306,18 +387,25 @@ impl App {
             self.last_key = key;
             self.dirty = true;
         }
-        if tick != self.tick || self.dirty {
+        if tick != self.tick || self.dirty || self.hidden {
             self.tick = tick;
-            self.dirty = false;
             let signal = self.path.with_file_name("activate");
             if signal.exists() && std::fs::remove_file(signal).is_ok() {
                 self.show_window(ctx);
             }
-            if let Err(e) = self.refresh() {
-                self.error = e.to_string();
+            // Throttle retries to new data, including on persistent read errors.
+            if !self.query_error.is_empty() {
+                self.dirty = true;
             }
+            self.query_error = self
+                .refresh()
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            self.dirty = false;
             let mut s = self.worker.state.lock().unwrap();
-            let _ = self.desktop.send.send(Some(Display {
+            self.desktop.update(Some(Display {
+                tick: s.tick,
                 config: self.cfg.clone(),
                 rates: s.data.rates,
                 totals: self.cache.proxy,
@@ -326,385 +414,6 @@ impl App {
             }));
         }
     }
-    fn sidebar(&mut self, ui: &mut Ui, p: Palette) {
-        let w = if ui.available_width() > 1000. {
-            205.
-        } else {
-            169.
-        };
-        Panel::left("rail")
-            .exact_size(w)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                Frame::new()
-                    .fill(p.rail)
-                    .inner_margin(Margin::symmetric(12, 17)),
-            )
-            .show(ui, |ui| {
-                let (head, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 58.), Sense::hover());
-                let l = head.left() + 2.;
-                let y = head.center().y;
-                ui.painter().image(
-                    self.logo.id(),
-                    Rect::from_center_size(pos2(l + 20., y), Vec2::splat(46.)),
-                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                    Color32::WHITE,
-                );
-                left(
-                    ui.painter(),
-                    pos2(l + 47., y),
-                    "ClashFlux",
-                    font(if w > 180. { 23. } else { 20. }),
-                    p.text,
-                );
-                ui.add_space(14.);
-                for i in 0..7 {
-                    if self.nav_item(ui, p, i) {
-                        self.nav(i);
-                    }
-                }
-                let h = ui.available_height();
-                if h > 136. {
-                    ui.add_space(h - 136.);
-                    let (r, rsp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 78.), Sense::click());
-                    if rsp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                        self.nav(6)
-                    }
-                    let a = r.left_top() + vec2(9., 10.);
-                    let state = self.worker.state.lock().unwrap();
-                    let sub = state.subs.iter().find(|s| s.active);
-                    left(ui.painter(), a, "当前套餐", font(14.), p.text);
-                    if let Some(s) = sub
-                        && s.total != 0
-                    {
-                        let ratio = s.used as f32 / s.total as f32;
-                        right(
-                            ui.painter(),
-                            pos2(r.right() - 8., a.y),
-                            format!("{:.0}%", ratio * 100.),
-                            12.,
-                            p.sub,
-                        );
-                        left(
-                            ui.painter(),
-                            a + vec2(0., 26.),
-                            format!("{} / {}", bytes(s.used), bytes(s.total)),
-                            FontId::proportional(12.5),
-                            p.text,
-                        );
-                        progress(
-                            ui.painter(),
-                            Rect::from_min_size(a + vec2(0., 47.), vec2(r.width() - 18., 6.)),
-                            ratio,
-                            p,
-                        );
-                    } else {
-                        left(
-                            ui.painter(),
-                            a + vec2(0., 27.),
-                            "暂无套餐用量",
-                            FontId::proportional(13.),
-                            p.sub,
-                        );
-                    }
-                }
-                ui.separator();
-                if self.nav_item(ui, p, 7) {
-                    self.nav(7)
-                }
-            });
-    }
-    fn nav_item(&self, ui: &mut Ui, p: Palette, i: usize) -> bool {
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 41.), Sense::click());
-        let active = i == self.page;
-        if active || resp.hovered() {
-            ui.painter()
-                .rect_filled(r, 9, if active { p.selected } else { p.edge });
-        }
-        let c = if active { p.blue } else { p.text };
-        let icon = if cfg!(windows) {
-            GLYPHS[i]
-        } else {
-            ["≋", "↔", "▣", "◎", "◇", "◷", "□", "⚙"][i]
-        };
-        left(
-            ui.painter(),
-            r.left_center() + vec2(14., 0.),
-            icon,
-            FontId::new(18., FontFamily::Name("mdl".into())),
-            c,
-        );
-        left(
-            ui.painter(),
-            r.left_center() + vec2(46., 0.),
-            PAGES[i],
-            if active {
-                font(16.)
-            } else {
-                FontId::proportional(16.)
-            },
-            c,
-        );
-        resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
-    }
-    fn header(&mut self, ui: &mut Ui, p: Palette) {
-        let (status, tick, err, transport) = {
-            let s = self.worker.state.lock().unwrap();
-            (
-                s.status.clone(),
-                s.tick,
-                s.db_error.clone(),
-                s.transport.clone(),
-            )
-        };
-        ui.horizontal(|ui| {
-            ui.label(rich(PAGES[self.page], 25.));
-            ui.add_space(6.);
-            let ok = status.is_empty() && tick > 0;
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(10.), Sense::hover());
-            ui.painter()
-                .circle_filled(r.center(), 4.5, if ok { GREEN } else { WARN });
-            let label = if ok {
-                "Mihomo 已连接"
-            } else if tick == 0 {
-                "正在连接"
-            } else {
-                "正在重连"
-            };
-            let resp = ui
-                .add(Label::new(RichText::new(label).size(13.).color(p.sub)).sense(Sense::click()))
-                .on_hover_text(if ok { transport } else { status.clone() });
-            if resp.clicked() {
-                self.nav(7);
-                self.selected_set = 1;
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.page == 0 || self.page == 5 {
-                    segment(ui, p, &mut self.scope, &SCOPES, 61.);
-                } else if (1..=3).contains(&self.page) {
-                    let mut v = self.scope.saturating_sub(1);
-                    segment(ui, p, &mut v, &SCOPES[1..], 68.);
-                    self.scope = v + 1;
-                }
-            });
-        });
-        ui.add_space(4.);
-        ui.separator();
-        for msg in [&err, &self.error, &self.shell_error] {
-            if !msg.is_empty() {
-                ui.colored_label(WARN, msg);
-            }
-        }
-        if !self.notice.is_empty() {
-            ui.colored_label(p.green, &self.notice);
-        }
-        if !status.is_empty() && self.scope > 0 && self.page == 0 {
-            ui.colored_label(WARN, format!("{status}  ·  点击上方连接状态进入设置"));
-        }
-    }
-    fn overview(&mut self, ui: &mut Ui, p: Palette) {
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 78.), Sense::hover());
-        let wide = r.width() > 820.;
-        for (i, label) in PERIODS.iter().enumerate() {
-            let x = r.left() + r.width() * i as f32 / 4.;
-            if i > 0 {
-                ui.painter()
-                    .vline(x, r.shrink(10.).y_range(), Stroke::new(1., p.edge));
-            }
-            let x = x + if i == 0 { 6. } else { 17. };
-            left(
-                ui.painter(),
-                pos2(x, r.top() + 15.),
-                label,
-                FontId::proportional(15.),
-                p.sub,
-            );
-            metric(
-                ui,
-                pos2(x, r.top() + 49.),
-                self.cache.totals[i],
-                if wide { 27. } else { 22. },
-                p,
-            );
-            let rect =
-                Rect::from_min_size(pos2(x, r.top()), vec2(r.width() / 4. - 16., r.height()));
-            let mut tip = sum_label(self.cache.totals[i]);
-            if !self.cache.first.is_empty() {
-                tip.push_str(&format!(
-                    "\n现有记录  {} 至 {}",
-                    self.cache.first, self.cache.last
-                ));
-            }
-            if ui
-                .interact(rect, ui.scope_id().with(("period", i)), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(tip)
-                .clicked()
-            {
-                self.nav(5);
-                self.period = i;
-            }
-        }
-        let rates = self.worker.state.lock().unwrap().data.rates[self.scope];
-        let available = ui.available_height();
-        let h = if self.scope == 0 {
-            (available - 150.).clamp(190., 480.)
-        } else {
-            (available - 335.).clamp(145., 395.)
-        };
-        box_frame(p).show(ui, |ui| {
-            let (title, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::hover());
-            for (i, (label, c)) in [("↓  下载", p.blue), ("↑  上传", p.green)]
-                .into_iter()
-                .enumerate()
-            {
-                let at = title.left_center() + vec2(i as f32 * if wide { 228. } else { 196. }, 0.);
-                left(ui.painter(), at, label, font(15.), c);
-                let v = rates
-                    .map(|f| speed(if i == 0 { f.down } else { f.up }))
-                    .unwrap_or_else(|| "—".into());
-                let (num, unit) = v.split_once(' ').unwrap_or((&v, ""));
-                let rect = left(ui.painter(), at + vec2(60., 0.), num, font(22.), p.text);
-                left(
-                    ui.painter(),
-                    rect.right_center() + vec2(4., 2.),
-                    unit,
-                    FontId::proportional(13.),
-                    p.sub,
-                );
-            }
-            let rect = Rect::from_min_size(title.right_top() - vec2(123., 0.), vec2(123., 36.));
-            ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-                ComboBox::from_id_salt("time")
-                    .width(120.)
-                    .selected_text(format!("近 {} 分钟", self.minutes))
-                    .show_ui(ui, |ui| {
-                        for n in [15, 30, 60] {
-                            ui.selectable_value(&mut self.minutes, n, format!("近 {n} 分钟"));
-                        }
-                    });
-            });
-            curve(ui, p, &self.cache.points, self.minutes, now(), h);
-        });
-        ui.add_space(6.);
-        if self.scope == 0 {
-            let s = self.worker.state.lock().unwrap();
-            ui.label(format!(
-                "当前网卡    {}",
-                if s.adapter.is_empty() {
-                    "未连接"
-                } else {
-                    &s.adapter
-                }
-            ));
-            ui.colored_label(
-                p.sub,
-                "网卡统计覆盖所选接口。切换到代理或直连即可查看 Clash 应用与网站排行。",
-            );
-        } else if ui.available_width() > 730. {
-            ui.columns(2, |cols| {
-                self.top(&mut cols[0], p, 2);
-                self.top(&mut cols[1], p, 3);
-            });
-        } else {
-            self.top(ui, p, 2);
-            self.top(ui, p, 3);
-        }
-    }
-    fn top(&mut self, ui: &mut Ui, p: Palette, page: usize) {
-        let mut selected = None;
-        let rows = if page == 2 {
-            &self.cache.apps
-        } else {
-            &self.cache.sites
-        };
-        box_frame(p).show(ui, |ui| {
-            let (head, resp) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 25.), Sense::click());
-            left(
-                ui.painter(),
-                head.left_center(),
-                if page == 2 {
-                    "应用排行"
-                } else {
-                    "网站排行"
-                },
-                font(17.),
-                p.text,
-            );
-            right(ui.painter(), head.right_center(), "今日   ›", 14., p.sub);
-            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                selected = Some(String::new())
-            }
-            for i in 0..4 {
-                let (r, rsp) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 31.), Sense::click());
-                if let Some((name, f)) = rows.get(i) {
-                    if rsp.hovered() {
-                        ui.painter().rect_filled(r.expand(3.), 5, p.rail);
-                    }
-                    badge(ui.painter(), r.left_center() + vec2(12., 0.), name);
-                    let x = r.left() + r.width() * 0.46;
-                    let clip = Rect::from_min_max(r.left_top(), pos2(x - 4., r.bottom()));
-                    left(
-                        &ui.painter().with_clip_rect(clip),
-                        r.left_center() + vec2(32., 0.),
-                        name,
-                        FontId::proportional(14.),
-                        p.text,
-                    );
-                    let ratio = f.total() as f32 / rows[0].1.total().max(1) as f32;
-                    progress(
-                        ui.painter(),
-                        Rect::from_min_max(
-                            pos2(x, r.center().y - 3.),
-                            pos2(r.right() - 95., r.center().y + 3.),
-                        ),
-                        ratio,
-                        p,
-                    );
-                    right(
-                        ui.painter(),
-                        r.right_center(),
-                        bytes(f.total()),
-                        14.,
-                        p.text,
-                    );
-                    if rsp
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(format!("{name}\n{}", sum_label(Some(*f))))
-                        .clicked()
-                    {
-                        selected = Some(name.clone());
-                    }
-                } else if i == 1 && rows.is_empty() {
-                    ui.painter().text(
-                        r.center(),
-                        Align2::CENTER_CENTER,
-                        "今日暂无记录",
-                        FontId::proportional(14.),
-                        p.sub,
-                    );
-                }
-            }
-        });
-        if let Some(item) = selected {
-            self.nav(page);
-            if page == 3 {
-                self.domain = item;
-                self.group = true;
-            } else {
-                self.related = item;
-            }
-        }
-    }
-}
-
-impl App {
     fn range_picker(&mut self, ui: &mut Ui, p: Palette) {
         ui.horizontal_wrapped(|ui| {
             segment(
@@ -715,9 +424,24 @@ impl App {
                 66.,
             );
             if self.period == 4 {
-                ui.add(TextEdit::singleline(&mut self.start).desired_width(100.));
+                ui.add(
+                    TextEdit::singleline(&mut self.start)
+                        .desired_width(95.)
+                        .hint_text("YYYY-MM-DD"),
+                );
                 ui.label("至");
-                ui.add(TextEdit::singleline(&mut self.end).desired_width(100.));
+                ui.add(
+                    TextEdit::singleline(&mut self.end)
+                        .desired_width(95.)
+                        .hint_text("YYYY-MM-DD"),
+                );
+            } else if let Some((from, to)) = self.range() {
+                let dates = match self.period {
+                    0 => to.to_string(),
+                    3 => "全部已保留记录".into(),
+                    _ => format!("{from}  至  {to}"),
+                };
+                ui.colored_label(p.sub, dates);
             }
             if self.range().is_none() {
                 ui.colored_label(WARN, "日期需为 YYYY-MM-DD，起始日期不能晚于结束日期");
@@ -726,13 +450,10 @@ impl App {
     }
     fn connections(&mut self, ui: &mut Ui, p: Palette) {
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.archived, false, "当前连接");
-            ui.selectable_value(&mut self.archived, true, "连接历史");
-            ui.add(
-                TextEdit::singleline(&mut self.query)
-                    .hint_text("搜索应用、目标、节点、规则")
-                    .desired_width(235.),
-            );
+            let mut index = usize::from(self.archived);
+            segment(ui, p, &mut index, &["当前连接", "连接历史"], 94.);
+            self.archived = index == 1;
+            search(ui, &mut self.query, "搜索应用、目标、节点、规则");
         });
         if self.archived {
             self.range_picker(ui, p);
@@ -753,16 +474,32 @@ impl App {
             .iter()
             .filter(|r| {
                 r.scope == self.scope
-                    && [r.app.as_str(), &r.host, &r.ip, &r.node, &r.rule, &r.net]
-                        .iter()
-                        .any(|v| v.to_lowercase().contains(&term))
+                    && (term.is_empty()
+                        || [r.app.as_str(), &r.host, &r.ip, &r.node, &r.rule, &r.net]
+                            .iter()
+                            .any(|v| v.to_lowercase().contains(&term)))
             })
             .collect();
+        if rows.is_empty() {
+            empty_state(
+                ui,
+                p,
+                if !term.is_empty() {
+                    "没有匹配的连接"
+                } else if self.archived {
+                    "所选日期没有连接记录"
+                } else {
+                    "暂无活动连接"
+                },
+            );
+            return;
+        }
         ui.label(RichText::new(format!("{} 条连接  ·  点击查看详情", rows.len())).color(p.sub));
         if let Some(id) = &self.expanded
             && let Some(r) = rows.iter().find(|v| &v.id == id)
         {
             box_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(rich(format!("{}   →   {}", r.app, r.host), 16.));
                 ui.label(format!(
                     "{}   {}:{}     节点  {}     规则  {}",
@@ -789,12 +526,17 @@ impl App {
         } else {
             ["应用", "目标", "节点", "↓ 下载", "↑ 上传", "累计"]
         };
-        let widths = [0.18, 0.40, 0.58, 0.72, 0.86, 1.];
-        line(ui, p, &labels, &widths, true);
+        let widths = if ui.available_width() < 740. {
+            [0.17, 0.38, 0.54, 0.70, 0.86, 1.]
+        } else {
+            [0.18, 0.43, 0.60, 0.74, 0.88, 1.]
+        };
+        ui.spacing_mut().item_spacing.y = 1.;
+        line(ui, p, &labels, &widths, RowKind::Header);
         ScrollArea::vertical()
-            .id_salt("connections")
+            .id_salt(("connections", self.scope, self.archived))
             .auto_shrink([false, false])
-            .show_rows(ui, 34., rows.len(), |ui, range| {
+            .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
                 for r in &rows[range] {
                     let a = if self.archived {
                         bytes(r.counter.down)
@@ -811,10 +553,12 @@ impl App {
                         p,
                         &[&r.app, &r.host, &r.node, &a, &b, &bytes(r.counter.total())],
                         &widths,
-                        false,
+                        RowKind::Connection(self.expanded.as_ref() == Some(&r.id)),
                     );
                     if result
-                        .on_hover_text(format!("{}  →  {}\n{}   {}", r.app, r.host, r.node, r.rule))
+                        .on_hover_ui(|ui| {
+                            ui.label(format!("{}  →  {}\n{}   {}", r.app, r.host, r.node, r.rule));
+                        })
                         .clicked()
                     {
                         self.expanded = if self.expanded.as_ref() == Some(&r.id) {
@@ -851,8 +595,10 @@ impl App {
                         self.domain.clear()
                     }
                     self.query.clear();
+                    self.dirty = true;
                 }
-                ui.label(rich(title, 16.));
+                ui.add(Label::new(rich(&title, 16.)).truncate())
+                    .on_hover_text(title);
             });
         }
         if hist {
@@ -860,14 +606,16 @@ impl App {
                 segment(ui, p, &mut self.granularity, &["按日", "按周", "按月"], 66.);
                 ui.colored_label(p.sub, "仅汇总有采样的日期");
             });
-            history_bars(ui, p, &self.report);
+            if self.range().is_some() && !self.report.is_empty() {
+                box_frame(p)
+                    .inner_margin(Margin::symmetric(14, 9))
+                    .show(ui, |ui| {
+                        history_bars(ui, p, &self.report);
+                    });
+            }
         } else {
             ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    TextEdit::singleline(&mut self.query)
-                        .hint_text("搜索排行")
-                        .desired_width(200.),
-                );
+                search(ui, &mut self.query, "搜索排行");
                 if self.page == 3 && self.domain.is_empty() && self.related.is_empty() {
                     ui.checkbox(&mut self.group, "合并主域名");
                 }
@@ -883,28 +631,45 @@ impl App {
                 }
             });
         }
-        if self.report.is_empty() {
-            ui.add_space(42.);
-            ui.vertical_centered(|ui| {
-                ui.colored_label(p.sub, "所选范围暂无记录");
-            });
+        if !self.related.is_empty() {
+            let today = Local::now().date_naive();
+            let cutoff =
+                store::cutoff(today, self.cfg.days[1]).max(store::cutoff(today, self.cfg.days[2]));
+            if self.cfg.days[1..=2].contains(&0) {
+                ui.colored_label(p.sub, "已停止保存应用与网站的关联记录");
+            } else if self
+                .range()
+                .is_some_and(|(from, _)| from.to_string() < cutoff)
+            {
+                ui.colored_label(
+                    p.sub,
+                    format!("根据当前保留设置，仅保留 {cutoff} 起的关联记录"),
+                );
+            }
+        }
+        if self.report.is_empty() || self.range().is_none() {
+            empty_state(ui, p, "所选范围暂无记录");
             return;
         }
         let q = self.query.to_lowercase();
         let rows: Vec<_> = self
             .report
             .iter()
-            .filter(|v| hist || v.0.to_lowercase().contains(&q))
+            .filter(|v| hist || q.is_empty() || v.0.to_lowercase().contains(&q))
             .collect();
+        if rows.is_empty() {
+            empty_state(ui, p, "没有匹配的记录");
+            return;
+        }
         let mut sum = Flow::default();
         for r in &rows {
             sum += r.1;
         }
-        ui.label(rich(
-            format!("{} 项      合计  {}", rows.len(), bytes(sum.total())),
-            16.,
-        ));
-        let cols = [0.40, 0.56, 0.72, 0.89, 1.];
+        ui.horizontal(|ui| {
+            ui.label(rich(format!("合计  {}", bytes(sum.total())), 17.));
+            ui.colored_label(p.sub, format!("共 {} 项", rows.len()));
+        });
+        let cols = [0.34, 0.50, 0.66, 0.82, 1.];
         let first = match self.page {
             2 if self.related.is_empty() => "应用",
             3 if !self.related.is_empty() => "应用",
@@ -912,17 +677,30 @@ impl App {
             5 => "时间",
             _ => "目标",
         };
-        line(ui, p, &[first, "下载", "上传", "合计", "占比"], &cols, true);
+        ui.spacing_mut().item_spacing.y = 1.;
+        line(
+            ui,
+            p,
+            &[first, "下载", "上传", "合计", "占比"],
+            &cols,
+            RowKind::Header,
+        );
+        let clickable = self.related.is_empty() && matches!(self.page, 2 | 3);
         let mut select = None;
         ScrollArea::vertical()
             .auto_shrink([false, false])
-            .id_salt("list")
-            .show_rows(ui, 34., rows.len(), |ui, range| {
+            .id_salt((
+                "list",
+                self.page,
+                self.scope,
+                &self.related,
+                &self.domain,
+                self.group,
+            ))
+            .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
                 for (name, f) in &rows[range] {
-                    let share = format!(
-                        "{:.1}%",
-                        f.total() as f64 / sum.total().max(1) as f64 * 100.
-                    );
+                    let ratio = f.total() as f64 / sum.total().max(1) as f64;
+                    let share = format!("{:.1}%", ratio * 100.);
                     let rsp = line(
                         ui,
                         p,
@@ -934,7 +712,11 @@ impl App {
                             &share,
                         ],
                         &cols,
-                        false,
+                        RowKind::Rank {
+                            ratio: ratio as f32,
+                            badge: (!hist).then_some(first == "目标"),
+                            clickable,
+                        },
                     );
                     if rsp.on_hover_text(name).clicked() {
                         select = Some(name.clone());
@@ -942,8 +724,7 @@ impl App {
                 }
             });
         if let Some(name) = select
-            && self.related.is_empty()
-            && matches!(self.page, 2 | 3)
+            && clickable
         {
             if self.page == 3 && self.group && self.domain.is_empty() {
                 self.domain = name
@@ -961,69 +742,95 @@ impl App {
             ui.colored_label(WARN, "未能读取订阅缓存，请检查 Verge 是否已安装。");
         }
         if st.subs.is_empty() {
-            ui.label("暂无可用的订阅信息");
+            empty_state(ui, p, "暂无可用的订阅信息");
         }
-        ScrollArea::vertical().show(ui, |ui| {
-            for sub in &st.subs {
-                ui.push_id(&sub.uid, |ui| {
-                    box_frame(p).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(rich(&sub.name, 19.));
-                            if sub.active {
-                                ui.colored_label(p.green, "当前使用");
-                            }
-                            ui.colored_label(
-                                p.sub,
-                                format!("更新于 {}", format_time(sub.updated, "%Y-%m-%d %H:%M")),
-                            );
-                        });
-                        if let Some(left) = sub.left() {
-                            let percent = sub.used as f32 / sub.total as f32;
-                            ui.label(format!(
-                                "已用 {}  /  {}       剩余 {}    ·    {:.1}%",
-                                bytes(sub.used),
-                                bytes(sub.total),
-                                bytes(left),
-                                percent * 100.
-                            ));
-                            let (r, _) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), 7.),
-                                Sense::hover(),
-                            );
-                            progress(ui.painter(), r, percent, p);
-                        } else {
-                            ui.colored_label(p.sub, "暂无套餐用量");
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(format!(
-                                "到期日  {}      每月重置日",
-                                format_time(sub.expire, "%Y-%m-%d")
-                            ));
-                            let mut v = self.cfg.resets.get(&sub.uid).copied().unwrap_or(0);
-                            let show = |n| {
-                                if n == 0 {
-                                    "未设置".into()
+        ScrollArea::vertical()
+            .id_salt("subscriptions")
+            .show(ui, |ui| {
+                for sub in &st.subs {
+                    ui.push_id(&sub.uid, |ui| {
+                        let outline = if sub.active { p.blue } else { p.edge };
+                        box_frame(p)
+                            .stroke(Stroke::new(1., outline))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(rich(&sub.name, 19.));
+                                    if sub.active {
+                                        Frame::new()
+                                            .fill(p.selected)
+                                            .corner_radius(6)
+                                            .inner_margin(Margin::symmetric(8, 4))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("当前使用")
+                                                        .size(13.)
+                                                        .color(p.blue),
+                                                );
+                                            });
+                                    }
+                                    ui.colored_label(
+                                        p.sub,
+                                        format!(
+                                            "更新于 {}",
+                                            format_time(sub.updated, "%Y-%m-%d %H:%M")
+                                        ),
+                                    );
+                                });
+                                if let Some(left) = sub.left() {
+                                    let percent = sub.used as f32 / sub.total as f32;
+                                    ui.horizontal(|ui| {
+                                        ui.colored_label(p.sub, "已用");
+                                        ui.label(rich(bytes(sub.used), 18.));
+                                        ui.colored_label(p.sub, format!("/  {}", bytes(sub.total)));
+                                        ui.label(format!("剩余  {}", bytes(left)));
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.colored_label(
+                                                    p.blue,
+                                                    format!("{:.1}%", percent * 100.),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    let (r, _) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 7.),
+                                        Sense::hover(),
+                                    );
+                                    progress(ui.painter(), r, percent, p);
                                 } else {
-                                    format!("每月 {n} 日")
+                                    ui.colored_label(p.sub, "暂无套餐用量");
                                 }
-                            };
-                            ComboBox::from_id_salt("reset")
-                                .selected_text(show(v))
-                                .show_ui(ui, |ui| {
-                                    for n in 0..=31 {
-                                        ui.selectable_value(&mut v, n, show(n));
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(p.sub, "到期日");
+                                    ui.label(format_time(sub.expire, "%Y-%m-%d"));
+                                    ui.add_space(14.);
+                                    ui.colored_label(p.sub, "每月重置日");
+                                    let mut v = self.cfg.resets.get(&sub.uid).copied().unwrap_or(0);
+                                    let show = |n| {
+                                        if n == 0 {
+                                            "未设置".into()
+                                        } else {
+                                            format!("每月 {n} 日")
+                                        }
+                                    };
+                                    ComboBox::from_id_salt("reset")
+                                        .selected_text(show(v))
+                                        .show_ui(ui, |ui| {
+                                            for n in 0..=31 {
+                                                ui.selectable_value(&mut v, n, show(n));
+                                            }
+                                        });
+                                    if v != self.cfg.resets.get(&sub.uid).copied().unwrap_or(0) {
+                                        self.edit.resets.insert(sub.uid.clone(), v);
+                                        self.dirty = true;
                                     }
                                 });
-                            if v != self.cfg.resets.get(&sub.uid).copied().unwrap_or(0) {
-                                self.edit.resets.insert(sub.uid.clone(), v);
-                                self.dirty = true;
-                            }
-                        });
+                            });
                     });
-                });
-            }
-        });
+                }
+            });
         drop(st);
         if self.edit.resets != self.cfg.resets {
             let mut c = self.cfg.clone();
@@ -1035,69 +842,150 @@ impl App {
         }
     }
 }
-fn line(ui: &mut Ui, p: Palette, labels: &[&str], ends: &[f32], heading: bool) -> Response {
-    let (r, rsp) = ui.allocate_exact_size(
-        vec2(ui.available_width(), 34.),
-        if heading {
-            Sense::hover()
-        } else {
+fn search(ui: &mut Ui, query: &mut String, hint: &str) {
+    ui.add(
+        TextEdit::singleline(query)
+            .margin(Margin::symmetric(10, 7))
+            .hint_text(hint)
+            .desired_width(215.),
+    );
+    if !query.is_empty() && ui.small_button("清空").clicked() {
+        query.clear();
+    }
+}
+
+const ROW_HEIGHT: f32 = 41.;
+enum RowKind {
+    Header,
+    Connection(bool),
+    Rank {
+        ratio: f32,
+        badge: Option<bool>,
+        clickable: bool,
+    },
+}
+fn line(ui: &mut Ui, p: Palette, labels: &[&str], ends: &[f32], kind: RowKind) -> Response {
+    let heading = matches!(kind, RowKind::Header);
+    let clickable = matches!(
+        kind,
+        RowKind::Connection(_)
+            | RowKind::Rank {
+                clickable: true,
+                ..
+            }
+    );
+    let (r, mut rsp) = ui.allocate_exact_size(
+        vec2(ui.available_width(), if heading { 35. } else { ROW_HEIGHT }),
+        if clickable {
             Sense::click()
+        } else {
+            Sense::hover()
         },
     );
-    if heading || rsp.hovered() {
-        ui.painter().rect_filled(r, 6, p.rail);
+    if clickable {
+        rsp = rsp.on_hover_cursor(CursorIcon::PointingHand);
     }
+    let fill = if matches!(kind, RowKind::Connection(true)) {
+        p.selected
+    } else if heading || rsp.hovered() || rsp.has_focus() {
+        p.rail
+    } else {
+        p.panel
+    };
+    let painter = ui.painter();
+    painter.rect_filled(r, if heading { 7 } else { 3 }, fill);
+    let numeric = if ends.len() == 6 { 3 } else { 1 };
     let mut begin = 0.;
     for (i, (s, end)) in labels.iter().zip(ends).enumerate() {
-        let sub = Rect::from_min_max(
-            pos2(r.left() + begin * r.width() + 6., r.top()),
-            pos2(r.left() + end * r.width() - 4., r.bottom()),
+        let mut cell = Rect::from_min_max(
+            pos2(r.left() + begin * r.width() + 8., r.top()),
+            pos2(r.left() + end * r.width() - 8., r.bottom()),
         );
-        let painter = ui.painter().with_clip_rect(sub.intersect(ui.clip_rect()));
-        if i >= ends.len() - if ends.len() == 6 { 3 } else { 4 } {
+        let color = if heading {
+            match i {
+                index if index == numeric => p.blue,
+                index if index == numeric + 1 => p.green,
+                _ => p.sub,
+            }
+        } else {
+            p.text
+        };
+        if i >= numeric {
+            if i == ends.len() - 1
+                && let RowKind::Rank { ratio, .. } = kind
+            {
+                progress(
+                    painter,
+                    Rect::from_min_size(
+                        cell.left_center() - vec2(0., 2.5),
+                        vec2((cell.width() - 57.).max(1.), 5.),
+                    ),
+                    ratio,
+                    p,
+                );
+            }
             right(
-                &painter,
-                sub.right_center(),
+                &painter.with_clip_rect(cell.intersect(ui.clip_rect())),
+                cell.right_center(),
                 s,
-                if heading { 13. } else { 13.5 },
-                if heading { p.sub } else { p.text },
+                if heading {
+                    13.
+                } else if cell.width() < 85. {
+                    12.5
+                } else {
+                    14.
+                },
+                color,
             );
         } else {
-            left(
-                &painter,
-                sub.left_center(),
+            if i == 0
+                && let RowKind::Rank {
+                    badge: Some(site), ..
+                } = kind
+            {
+                badge(ui, cell.left_center() + vec2(13., 0.), s, site);
+                cell.min.x += 36.;
+            }
+            ellipsis(
+                painter,
+                cell,
                 s,
-                FontId::proportional(14.),
-                if heading { p.sub } else { p.text },
+                FontId::proportional(if heading { 13. } else { 14. }),
+                color,
             );
         }
         begin = *end;
     }
     rsp
 }
-impl eframe::App for App {
+pub struct Window<'a>(&'a mut App);
+impl eframe::App for Window<'_> {
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        self.tick(ctx);
+        self.0.tick(Some(ctx));
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        self.draw(ui)
+        if !self.0.minimized && !self.0.hidden {
+            self.0.draw(ui)
+        }
     }
 }
 impl App {
     fn draw(&mut self, ui: &mut Ui) {
         let p = Palette::new(ui.visuals().dark_mode);
+        let margin = if ui.available_width() < 1000. { 16 } else { 24 };
         self.sidebar(ui, p);
         CentralPanel::default()
             .frame(
                 Frame::new()
                     .fill(p.bg)
-                    .inner_margin(Margin::symmetric(24, 18)),
+                    .inner_margin(Margin::symmetric(margin, 18)),
             )
             .show(ui, |ui| {
                 self.header(ui, p);
                 match self.page {
                     0 => {
                         ScrollArea::vertical()
+                            .id_salt(("overview", self.scope))
                             .auto_shrink([false, false])
                             .show(ui, |ui| self.overview(ui, p));
                     }
@@ -1113,24 +1001,31 @@ impl App {
     }
 }
 
-#[test]
-fn render_light_dark_windows() {
+#[cfg(test)]
+fn offline_app() -> App {
     use std::sync::mpsc;
-    let ctx = Context::default();
     let stub = Desktop {
+        #[cfg(windows)]
+        signal: 0,
         send: mpsc::channel().0,
         events: mpsc::channel().1,
         worker: None,
     };
     let db = Db::open(std::path::Path::new(":memory:")).unwrap();
-    let mut app = App::with_services(
-        &ctx,
+    App::with_services(
         PathBuf::from(":memory:"),
         db,
         Config::default(),
         Engine::offline(),
         stub,
-    );
+    )
+}
+
+#[test]
+fn render_light_dark_windows() {
+    let ctx = Context::default();
+    let mut app = offline_app();
+    let _ = app.open(&ctx);
     for (pref, size) in [(1, vec2(1180., 754.)), (2, vec2(834., 575.))] {
         theme(&ctx, pref);
         for page in 0..14 {
@@ -1148,4 +1043,80 @@ fn render_light_dark_windows() {
             assert!(mesh.iter().all(|v| v.clip_rect.is_finite()));
         }
     }
+}
+
+#[test]
+fn reports_switch_filters_and_clear_linked_rows() {
+    let mut app = offline_app();
+    let day = Local::now().date_naive();
+    let mut data = FrameData::default();
+    data.totals[1].down = 123;
+    data.rows.push(Row {
+        id: "a".into(),
+        scope: 1,
+        host: "api.example.org".into(),
+        app: "A".into(),
+        flow: data.totals[1],
+        ..Default::default()
+    });
+    app.db.record(&data, day, now(), &app.cfg, true).unwrap();
+    app.nav(3);
+    app.refresh().unwrap();
+    assert_eq!(app.report[0].0, "example.org");
+    app.domain = app.report[0].0.clone();
+    app.refresh().unwrap();
+    assert_eq!(app.report[0].0, "api.example.org");
+    app.related = app.report[0].0.clone();
+    app.refresh().unwrap();
+    assert_eq!(app.report[0].0, "A");
+    app.scope = 2;
+    app.refresh().unwrap();
+    assert!(app.report.is_empty());
+    app.scope = 1;
+    app.worker
+        .settings
+        .lock()
+        .unwrap()
+        .2
+        .add(&data, day, now(), &app.cfg, false);
+    app.clear_records(2).unwrap();
+    app.refresh().unwrap();
+    assert!(app.report.is_empty());
+    app.nav(2);
+    app.refresh().unwrap();
+    assert_eq!(app.report[0].1.total(), 246);
+}
+
+#[cfg(windows)]
+#[test]
+fn closing_releases_view_and_reopen_flushes_pending_totals() {
+    let mut app = offline_app();
+    let ctx = Context::default();
+    let _ = app.open(&ctx);
+    let mut raw = RawInput::default();
+    raw.viewports
+        .get_mut(&ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(ViewportEvent::Close);
+    let _ = ctx.run_logic(&raw, |ctx| app.tick(Some(ctx)));
+    assert!(app.release_window());
+    assert!(app.logo.is_none());
+    let mut data = FrameData::default();
+    data.totals[1].up = 7;
+    app.worker.settings.lock().unwrap().2.add(
+        &data,
+        Local::now().date_naive(),
+        now(),
+        &app.cfg,
+        false,
+    );
+    app.show_window(None);
+    let ctx = Context::default();
+    let _ = app.open(&ctx);
+    app.refresh().unwrap();
+    assert_eq!(app.cache.totals[0].unwrap().up, 7);
+    app.cfg.background = false;
+    let _ = ctx.run_logic(&raw, |ctx| app.tick(Some(ctx)));
+    assert!(!app.release_window());
 }

@@ -83,7 +83,7 @@ impl Db {
         let tx = self.0.transaction()?;
         tx.execute("INSERT INTO settings VALUES (1,?1,COALESCE(?2,X'')) ON CONFLICT(id) DO UPDATE SET config=?1,key_blob=COALESCE(?2,key_blob)",
             params![serde_json::to_string(cfg)?,enc])?;
-        Self::expire(&tx, cfg, day)?;
+        Self::expire(&tx, &cfg.days, day)?;
         tx.commit()?;
         Ok(())
     }
@@ -114,8 +114,8 @@ impl Db {
         }
         Ok(())
     }
-    fn expire(c: &Connection, cfg: &Config, day: NaiveDate) -> Result<()> {
-        for (i, n) in cfg.days.iter().enumerate() {
+    fn expire(c: &Connection, days: &[i32; 6], day: NaiveDate) -> Result<()> {
+        for (i, n) in days.iter().enumerate() {
             if *n != -1 {
                 Self::remove(c, i, &cutoff(day, *n))?;
             }
@@ -128,6 +128,7 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
+    #[cfg(test)]
     pub fn record(
         &mut self,
         data: &FrameData,
@@ -136,83 +137,9 @@ impl Db {
         cfg: &Config,
         maintenance: bool,
     ) -> Result<()> {
-        let tx = self.0.transaction()?;
-        if maintenance {
-            Self::expire(&tx, cfg, day)?
-        }
-        let d = day.to_string();
-        {
-            let mut st = tx.prepare_cached(
-                "INSERT INTO usage VALUES(?1,?2,?3,?4,?5,?6,?7)
-                ON CONFLICT DO UPDATE SET down=down+excluded.down,up=up+excluded.up",
-            )?;
-            let mut add =
-                |kind: usize, scope: usize, name: &str, other: &str, f: Flow| -> Result<()> {
-                    if kind == 6 || cfg.days[kind] != 0 {
-                        st.execute(params![
-                            kind as i32,
-                            scope as i32,
-                            d,
-                            name,
-                            other,
-                            i64::try_from(f.down)?,
-                            i64::try_from(f.up)?
-                        ])?;
-                    }
-                    Ok(())
-                };
-            for i in 0..3 {
-                let f = data.totals[i];
-                if data.rates[i].is_none() && f.total() == 0 {
-                    continue;
-                }
-                add(0, i, "", "", f)?;
-                if cfg.days[4] != 0 {
-                    tx.execute("INSERT INTO minutes VALUES(?1,?2,?3,?4,?5,1)
-                      ON CONFLICT DO UPDATE SET down=down+excluded.down,up=up+excluded.up,samples=samples+1",
-                      params![t/60*60,i as i32,d,i64::try_from(f.down)?,i64::try_from(f.up)?])?;
-                }
-            }
-            let mut hist=tx.prepare_cached("INSERT INTO history VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
-                ON CONFLICT DO UPDATE SET seen=excluded.seen,down=down+excluded.down,up=up+excluded.up")?;
-            for r in &data.rows {
-                if r.scope >= 3 {
-                    continue;
-                }
-                let f = r.flow;
-                if cfg.days[5] != 0 {
-                    hist.execute(params![
-                        d,
-                        r.id,
-                        r.scope as i32,
-                        r.app,
-                        r.host,
-                        r.node,
-                        r.ip,
-                        r.port,
-                        r.net,
-                        r.rule,
-                        r.start,
-                        t,
-                        i64::try_from(f.down)?,
-                        i64::try_from(f.up)?
-                    ])?;
-                }
-                if f.total() == 0 {
-                    continue;
-                }
-                add(1, r.scope, &r.app, "", f)?;
-                add(2, r.scope, &r.host, "", f)?;
-                if r.scope == 1 {
-                    add(3, r.scope, &r.node, "", f)?
-                }
-                if cfg.days[1] != 0 && cfg.days[2] != 0 {
-                    add(6, r.scope, &r.app, &r.host, f)?
-                }
-            }
-        }
-        tx.commit()?;
-        Ok(())
+        let mut batch = Pending::default();
+        batch.add(data, day, t, cfg, maintenance);
+        batch.flush(self)
     }
     pub fn counts(&self) -> Result<[u64; 6]> {
         let mut out = [0; 6];
@@ -340,4 +267,161 @@ pub fn periods(days: &Ranking, today: NaiveDate) -> [Option<Flow>; 4] {
         }
     }
     out
+}
+
+// Combine repeated keys (especially app/site pairs) before touching SQLite.
+// The transaction owns no counters: failed commits leave the entire batch retryable.
+#[derive(Default)]
+pub struct Pending {
+    usage: std::collections::HashMap<(NaiveDate, i32, i32, String, String), Flow>,
+    minutes: std::collections::HashMap<(NaiveDate, i64, i32), (Flow, u32)>,
+    history: std::collections::HashMap<(NaiveDate, String), Row>,
+    maintenance: Option<(NaiveDate, [i32; 6])>,
+    pub samples: u32,
+}
+impl Pending {
+    pub fn full(&self) -> bool {
+        self.samples >= 30 || self.usage.len() + self.history.len() >= 8192
+    }
+    pub fn add(
+        &mut self,
+        data: &FrameData,
+        day: NaiveDate,
+        t: i64,
+        cfg: &Config,
+        maintenance: bool,
+    ) {
+        self.samples += 1;
+        if maintenance {
+            self.maintenance = Some((day, cfg.days))
+        }
+        let mut add = |kind: usize, scope: usize, name: &str, other: &str, f: Flow| {
+            if kind == 6 || cfg.days[kind] != 0 {
+                *self
+                    .usage
+                    .entry((
+                        day,
+                        kind as i32,
+                        scope as i32,
+                        name.to_owned(),
+                        other.to_owned(),
+                    ))
+                    .or_default() += f;
+            }
+        };
+        for scope in 0..3 {
+            let f = data.totals[scope];
+            if f.total() > 0 || data.rates[scope].is_some() {
+                add(0, scope, "", "", f)
+            }
+            // A catch-up delta belongs in the day's total, never in a one-second rate.
+            if cfg.days[4] != 0
+                && let Some(rate) = data.rates[scope]
+            {
+                let v = self
+                    .minutes
+                    .entry((day, t / 60 * 60, scope as i32))
+                    .or_default();
+                v.0 += rate;
+                v.1 += 1;
+            }
+        }
+        for r in &data.rows {
+            if r.scope >= 3 {
+                continue;
+            }
+            let f = r.flow;
+            if cfg.days[5] != 0 {
+                let row = self
+                    .history
+                    .entry((day, r.id.clone()))
+                    .or_insert_with(|| Row {
+                        flow: Flow::default(),
+                        ..r.clone()
+                    });
+                row.seen = t;
+                row.flow += f;
+            }
+            if f.total() == 0 {
+                continue;
+            }
+            add(1, r.scope, &r.app, "", f);
+            add(2, r.scope, &r.host, "", f);
+            if r.scope == 1 {
+                add(3, r.scope, &r.node, "", f)
+            }
+            if cfg.days[1] != 0 && cfg.days[2] != 0 {
+                add(6, r.scope, &r.app, &r.host, f)
+            }
+        }
+    }
+    pub fn flush(&mut self, db: &mut Db) -> Result<()> {
+        if self.samples == 0 {
+            return Ok(());
+        }
+        let tx = db.0.transaction()?;
+        {
+            let mut st = tx.prepare_cached(
+                "INSERT INTO usage VALUES(?1,?2,?3,?4,?5,?6,?7)
+                ON CONFLICT DO UPDATE SET down=down+excluded.down,up=up+excluded.up
+                WHERE excluded.down<>0 OR excluded.up<>0",
+            )?;
+            for ((date, kind, scope, name, other), f) in &self.usage {
+                st.execute(params![
+                    kind,
+                    scope,
+                    date.to_string(),
+                    name,
+                    other,
+                    i64::try_from(f.down)?,
+                    i64::try_from(f.up)?
+                ])?;
+            }
+            let mut st=tx.prepare_cached("INSERT INTO minutes VALUES(?1,?2,?3,?4,?5,?6)
+                ON CONFLICT DO UPDATE SET down=down+excluded.down,up=up+excluded.up,samples=samples+excluded.samples")?;
+            for ((day, t, scope), (f, n)) in &self.minutes {
+                st.execute(params![
+                    t,
+                    scope,
+                    day.to_string(),
+                    i64::try_from(f.down)?,
+                    i64::try_from(f.up)?,
+                    n
+                ])?;
+            }
+            if !self.history.is_empty() {
+                let mut hist=tx.prepare_cached("INSERT INTO history VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+                    ON CONFLICT DO UPDATE SET seen=excluded.seen,app=excluded.app,host=excluded.host,
+                    down=down+excluded.down,up=up+excluded.up")?;
+                for ((day, _), r) in &self.history {
+                    hist.execute(params![
+                        day.to_string(),
+                        r.id,
+                        r.scope as i32,
+                        r.app,
+                        r.host,
+                        r.node,
+                        r.ip,
+                        r.port,
+                        r.net,
+                        r.rule,
+                        r.start,
+                        r.seen,
+                        i64::try_from(r.flow.down)?,
+                        i64::try_from(r.flow.up)?
+                    ])?;
+                }
+            }
+        }
+        if let Some((day, days)) = self.maintenance {
+            Db::expire(&tx, &days, day)?;
+        }
+        tx.commit()?;
+        self.usage.clear();
+        self.history.clear();
+        self.minutes.clear();
+        self.maintenance = None;
+        self.samples = 0;
+        Ok(())
+    }
 }

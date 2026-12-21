@@ -1,5 +1,5 @@
+use crate::engine::Wake;
 use crate::model::*;
-use eframe::egui;
 use std::sync::mpsc;
 pub enum Action {
     Show,
@@ -10,6 +10,7 @@ pub enum Action {
 }
 #[derive(Default)]
 pub struct Display {
+    pub tick: u64,
     pub config: Config,
     pub rates: [Option<Flow>; 3],
     pub totals: [Option<Flow>; 4],
@@ -20,13 +21,24 @@ pub struct Desktop {
     pub send: mpsc::Sender<Option<Display>>,
     pub events: mpsc::Receiver<Action>,
     pub worker: Option<std::thread::JoinHandle<()>>,
+    #[cfg(windows)]
+    pub signal: isize,
 }
 impl Desktop {
-    pub fn start(ctx: egui::Context) -> Self {
+    pub fn start(ctx: Wake) -> Self {
         let (send, recv) = mpsc::channel();
         let (tx, events) = mpsc::channel();
         #[cfg(windows)]
-        let worker = Some(std::thread::spawn(move || win::run(ctx, recv, tx)));
+        let signal = unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+            ) as isize
+        };
+        #[cfg(windows)]
+        let worker = Some(std::thread::spawn(move || win::run(ctx, recv, tx, signal)));
         #[cfg(not(windows))]
         let worker = {
             let _ = (ctx, recv, tx);
@@ -36,36 +48,74 @@ impl Desktop {
             send,
             events,
             worker,
+            #[cfg(windows)]
+            signal,
+        }
+    }
+    pub fn update(&self, value: Option<Display>) {
+        let _ = self.send.send(value);
+        #[cfg(windows)]
+        if self.signal != 0 {
+            // Handle is closed only after the widget thread has finished.
+            unsafe {
+                windows_sys::Win32::System::Threading::SetEvent(self.signal as _);
+            }
         }
     }
 }
 impl Drop for Desktop {
     fn drop(&mut self) {
-        let _ = self.send.send(None);
+        self.update(None);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        #[cfg(windows)]
+        if self.signal != 0 {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.signal as _);
+            }
+        }
     }
 }
+/// Draw the two folded ribbons locally for the title bar, sidebar and tray.
 pub fn logo(n: usize) -> Vec<u8> {
-    let mut pixels = Vec::new();
+    let mut pixels = Vec::with_capacity(n * n * 4);
+    // Coordinates are normalized; 3x3 subpixel coverage keeps the tray sizes legible.
+    let triangles = [
+        ([(0.02, 0.83), (0.50, 0.45), (0.22, 0.16)], [74, 110, 244]),
+        ([(0.22, 0.16), (0.50, 0.45), (0.75, 0.38)], [101, 149, 255]),
+        ([(0.02, 0.83), (0.50, 0.45), (0.31, 0.49)], [122, 180, 255]),
+        ([(0.25, 0.62), (0.50, 0.55), (0.78, 0.84)], [38, 203, 165]),
+        ([(0.50, 0.55), (0.78, 0.84), (0.98, 0.17)], [21, 184, 161]),
+        ([(0.50, 0.55), (0.98, 0.17), (0.69, 0.51)], [100, 214, 228]),
+    ];
+    let cross = |(a, b): (f32, f32), (c, d): (f32, f32), u: f32, v: f32| {
+        (c - a) * (v - b) - (d - b) * (u - a)
+    };
     for y in 0..n {
         for x in 0..n {
-            let u = x as f32 / n as f32;
-            let v = y as f32 / n as f32;
-            let top = (v - 0.49 + (u * 5.9).sin() * 0.14).abs() < 0.147;
-            let bottom = (v - 0.59 + (u * 5.9).sin() * 0.14).abs() < 0.148;
-            let inside = (0.07..0.93).contains(&(u + 0.32 * (v - 0.5)));
-            let c = if inside && (top || bottom) {
-                if v > 0.9 - u * 0.74 {
-                    [24, 193, 173, 255]
-                } else {
-                    [67, 110 + (u * 100.) as u8, 254, 255]
+            let (mut r, mut g, mut b, mut count) = (0, 0, 0, 0);
+            for k in 0..9 {
+                let u = (x as f32 + ((k % 3) as f32 + 0.5) / 3.) / n as f32;
+                let v = (y as f32 + ((k / 3) as f32 + 0.5) / 3.) / n as f32;
+                for ([a, z, c], [red, green, blue]) in triangles {
+                    let e = [cross(a, z, u, v), cross(z, c, u, v), cross(c, a, u, v)];
+                    if e.iter().all(|v| *v >= 0.) || e.iter().all(|v| *v <= 0.) {
+                        r += red;
+                        g += green;
+                        b += blue;
+                        count += 1;
+                        break;
+                    }
                 }
-            } else {
-                [0, 0, 0, 0]
-            };
-            pixels.extend(c);
+            }
+            let den = count.max(1);
+            pixels.extend([
+                (r / den) as u8,
+                (g / den) as u8,
+                (b / den) as u8,
+                (255 * count / 9) as u8,
+            ]);
         }
     }
     pixels
@@ -82,19 +132,23 @@ mod win {
         UI::{HiDpi::GetDpiForWindow, Shell::*, WindowsAndMessaging::*},
     };
     struct State {
-        ctx: egui::Context,
+        ctx: Wake,
         tx: mpsc::Sender<Action>,
         display: Display,
         history: VecDeque<Flow>,
         floating: HWND,
     }
-    thread_local! {static STATE:RefCell<Option<State>>=const{RefCell::new(None)};}
+    thread_local! {
+        static STATE:RefCell<Option<State>>=const{RefCell::new(None)};
+        static RESTART:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+        static TRAY_MESSAGE:u32=unsafe{RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())};
+    }
     const NOTIFY: u32 = WM_APP + 1;
     fn emit(action: Action) {
         STATE.with_borrow(|s| {
             if let Some(s) = s {
                 let _ = s.tx.send(action);
-                s.ctx.request_repaint();
+                s.ctx.notify();
             }
         });
     }
@@ -131,7 +185,11 @@ mod win {
             };
             let [r, g, b] = c.colors[i % 2];
             rows.push((
-                format!("{} {}", names[i], format_size(v, c.unit, i < 4)),
+                format!(
+                    "{} {}",
+                    names[i],
+                    format_size(v, if i < 4 { c.unit } else { 0 }, i < 4)
+                ),
                 u32::from_le_bytes([r, g, b, 0]),
             ))
         }
@@ -240,6 +298,10 @@ mod win {
     }
     unsafe extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         unsafe {
+            if msg != 0 && TRAY_MESSAGE.with(|m| msg == *m) {
+                RESTART.set(true);
+                return 0;
+            }
             let event = if msg == NOTIFY { lp as u32 } else { msg };
             match event {
                 WM_PAINT => {
@@ -393,7 +455,12 @@ mod win {
             ok != 0
         }
     }
-    pub fn run(ctx: egui::Context, rx: mpsc::Receiver<Option<Display>>, tx: mpsc::Sender<Action>) {
+    pub fn run(
+        ctx: Wake,
+        rx: mpsc::Receiver<Option<Display>>,
+        tx: mpsc::Sender<Action>,
+        signal: isize,
+    ) {
         unsafe {
             let class = wide("ClashFluxWidgets");
             let wc = WNDCLASSW {
@@ -433,6 +500,7 @@ mod win {
             let mut bar = null_mut();
             let mut failed = false;
             let mut visible = false;
+            let mut previous_size = (0, 0);
             STATE.replace(Some(State {
                 ctx,
                 tx,
@@ -440,22 +508,46 @@ mod win {
                 history: VecDeque::new(),
                 floating,
             }));
-            loop {
+            'messages: loop {
+                if signal != 0 {
+                    let event = signal as HANDLE;
+                    MsgWaitForMultipleObjectsEx(
+                        1,
+                        &event,
+                        u32::MAX,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    );
+                } else {
+                    MsgWaitForMultipleObjectsEx(
+                        0,
+                        null_mut(),
+                        500,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    );
+                }
                 let mut m = MSG::default();
                 while PeekMessageW(&mut m, null_mut(), 0, 0, PM_REMOVE) != 0 {
                     TranslateMessage(&m);
                     DispatchMessageW(&m);
                 }
-                let mut d = match rx.recv_timeout(std::time::Duration::from_millis(35)) {
-                    Ok(Some(v)) => v,
-                    Ok(None) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(_) => break,
-                };
+                if RESTART.replace(false) {
+                    added = false;
+                }
+                let mut latest = None;
+                let mut notices = Vec::new();
+                while let Ok(update) = rx.try_recv() {
+                    let Some(mut d) = update else { break 'messages };
+                    notices.append(&mut d.notices);
+                    latest = Some(d);
+                }
+                let Some(mut d) = latest else { continue };
+                d.notices = notices;
                 field(&mut ni.szTip, "ClashFlux · 点击打开，右键菜单");
                 ni.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
                 if d.config.tray || !d.notices.is_empty() {
-                    if !added || Shell_NotifyIconW(NIM_MODIFY, &ni) == 0 {
+                    if !added {
                         added = Shell_NotifyIconW(NIM_ADD, &ni) != 0;
                     }
                     if !d.notices.is_empty() {
@@ -500,9 +592,8 @@ mod win {
                         height,
                         SWP_NOACTIVATE | SWP_SHOWWINDOW | if visible { SWP_NOMOVE } else { 0 },
                     );
-                    if !visible
-                        || STATE.with_borrow(|s| s.as_ref().unwrap().display.config.float != *w)
-                    {
+                    if !visible || previous_size != (width, height) {
+                        previous_size = (width, height);
                         let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, 22, 22);
                         if SetWindowRgn(floating, region, 1) == 0 {
                             DeleteObject(region);
@@ -515,13 +606,20 @@ mod win {
                 visible = d.config.floating;
                 STATE.with_borrow_mut(|s| {
                     let s = s.as_mut().unwrap();
-                    if let Some(f) = d.rates[1] {
-                        s.history.push_back(f);
-                        if s.history.len() > 33 {
-                            s.history.pop_front();
+                    let items = d.config.float.items;
+                    let scope = usize::from(items[0] || items[1] || !(items[2] || items[3]));
+                    if !visible || items != s.display.config.float.items {
+                        s.history.clear();
+                    }
+                    if visible && s.display.tick != d.tick {
+                        if let Some(f) = d.rates[scope] {
+                            s.history.push_back(f);
+                            if s.history.len() > 33 {
+                                s.history.pop_front();
+                            }
+                        } else {
+                            s.history.clear()
                         }
-                    } else {
-                        s.history.clear()
                     }
                     d.notices.clear();
                     s.display = d;
