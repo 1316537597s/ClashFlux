@@ -68,6 +68,9 @@ pub struct App {
     granularity: usize,
     archived: bool,
     expanded: Option<String>,
+    conn_sort: (usize, bool),
+    rank_sort: (usize, bool),
+    last_window_size: Option<[f32; 2]>,
     cache: Overview,
     tick: u64,
     report: Ranking,
@@ -105,21 +108,78 @@ impl App {
         db: Db,
         cfg: Config,
         wake: crate::engine::Wake,
+        launched_at_startup: bool,
     ) -> anyhow::Result<Self> {
         let worker = Engine::start(wake.clone(), path.clone(), cfg.clone())?;
         let desktop = Desktop::start(wake);
-        Ok(Self::with_services(path, db, cfg, worker, desktop))
+        Ok(Self::with_services(
+            path,
+            db,
+            cfg,
+            worker,
+            desktop,
+            launched_at_startup,
+        ))
+    }
+
+    pub fn saved_window_size(&self) -> [f32; 2] {
+        self.cfg
+            .window_size
+            .map(|[w, h]| [w.clamp(834., 3840.), h.clamp(575., 2160.)])
+            .unwrap_or([1180., 754.])
     }
 
     fn clear_records(&mut self, i: usize) -> anyhow::Result<()> {
         let mut guard = self.worker.settings.lock().unwrap();
         guard.2.flush(&mut self.db)?;
-        self.db.clear(i)
+        self.db.clear(i)?;
+        let _ = self.db.compact();
+        Ok(())
     }
 
-    fn with_services(path: PathBuf, db: Db, cfg: Config, worker: Engine, desktop: Desktop) -> Self {
+    pub(super) fn compact_db(&mut self) -> anyhow::Result<()> {
+        let mut guard = self.worker.settings.lock().unwrap();
+        guard.2.flush(&mut self.db)?;
+        self.db.compact()
+    }
+
+    fn save_window_size(&mut self) {
+        let Some([w, h]) = self.last_window_size else {
+            return;
+        };
+        if !(800.0..=4096.0).contains(&w) || !(520.0..=2560.0).contains(&h) {
+            return;
+        }
+        let next = [w.round(), h.round()];
+        let changed = self
+            .cfg
+            .window_size
+            .is_none_or(|[ow, oh]| (ow - next[0]).abs() >= 2. || (oh - next[1]).abs() >= 2.);
+        if !changed {
+            return;
+        }
+        let mut c = self.cfg.clone();
+        c.window_size = Some(next);
+        self.edit.window_size = Some(next);
+        let _ = self.commit(c, None);
+    }
+
+    fn copy_with_toast(&mut self, ctx: &Context, text: &str, label: &str) {
+        ctx.copy_text(text.to_owned());
+        self.notice = format!("已复制{label}");
+        self.saved_at = Some(Instant::now());
+    }
+
+    fn with_services(
+        path: PathBuf,
+        db: Db,
+        cfg: Config,
+        worker: Engine,
+        desktop: Desktop,
+        launched_at_startup: bool,
+    ) -> Self {
         let day = Local::now().date_naive();
-        let hidden = cfg!(windows) && cfg.hidden;
+        let hidden = cfg!(windows) && (cfg.hidden || launched_at_startup);
         let endpoint_draft = cfg.endpoint.clone();
         let custom_days = cfg.days;
         Self {
@@ -152,6 +212,9 @@ impl App {
             granularity: 0,
             archived: false,
             expanded: None,
+            conn_sort: (0, true),
+            rank_sort: (3, true),
+            last_window_size: None,
             cache: Overview::default(),
             tick: 0,
             report: Vec::new(),
@@ -183,6 +246,7 @@ impl App {
 
     pub fn finish(&mut self) -> anyhow::Result<()> {
         self.flush_debounced_save(None);
+        self.save_window_size();
         self.worker.stop();
         self.worker.settings.lock().unwrap().2.flush(&mut self.db)
     }
@@ -204,6 +268,7 @@ impl App {
 
     pub fn release_window(&mut self) -> bool {
         self.flush_debounced_save(None);
+        self.save_window_size();
         self.logo = None;
         self.past = store::Totals::new();
         self.minimized = false;
@@ -229,8 +294,11 @@ impl App {
         self.expanded = None;
         self.period = if page == 5 { 2 } else { 0 };
         self.archived = false;
+        self.conn_sort = (0, true);
+        self.rank_sort = (if page == 5 { 0 } else { 3 }, true);
         self.dirty = true;
         self.notice.clear();
+        self.saved_at = None;
         if (1..=4).contains(&page) && self.scope == 0 || page == 4 {
             self.scope = 1;
         }
@@ -426,18 +494,52 @@ impl App {
                         }
                     }
                 }
+                Action::FloatLock(locked) => {
+                    if self.cfg.float_locked != locked {
+                        let mut c = self.cfg.clone();
+                        c.float_locked = locked;
+                        self.edit.float_locked = locked;
+                        if let Err(e) = self.commit(c, None) {
+                            self.error = e.to_string();
+                        }
+                    }
+                }
+                Action::FloatReset => {
+                    if self.cfg.float_pos.is_some() {
+                        let mut c = self.cfg.clone();
+                        c.float_pos = None;
+                        self.edit.float_pos = None;
+                        if let Err(e) = self.commit(c, None) {
+                            self.error = e.to_string();
+                        }
+                    }
+                }
             }
         }
         if let Some(ctx) = ctx {
             if ctx.input(|i| i.viewport().close_requested()) {
                 self.flush_debounced_save(Some(ctx));
+                self.save_window_size();
                 self.hidden = !self.quit && cfg!(windows) && self.cfg.background;
                 return;
             }
-            let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+            let (minimized, inner_rect) = ctx.input(|i| {
+                (
+                    i.viewport().minimized == Some(true),
+                    i.viewport().inner_rect,
+                )
+            });
             if self.minimized != minimized {
                 self.minimized = minimized;
                 self.dirty = true
+            }
+            if !minimized
+                && !self.hidden
+                && let Some(rect) = inner_rect
+                && rect.width() >= 800.
+                && rect.height() >= 520.
+            {
+                self.last_window_size = Some([rect.width(), rect.height()]);
             }
         }
         let tick = self.worker.state.lock().unwrap().tick;
@@ -551,7 +653,7 @@ impl App {
 
     fn connections(&mut self, ui: &mut Ui, p: Palette) {
         let mut goto_data_settings = false;
-        let rows: Vec<Row> = {
+        let mut rows: Vec<Row> = {
             let s = self.worker.state.lock().unwrap();
             let list = if self.archived {
                 &self.archive
@@ -570,6 +672,23 @@ impl App {
                 .cloned()
                 .collect()
         };
+        let (sort_col, sort_desc) = self.conn_sort;
+        if sort_col >= 3 {
+            let archived = self.archived;
+            rows.sort_by(|a, b| {
+                let key = |r: &Row| match sort_col {
+                    3 if archived => r.counter.down,
+                    3 => r.rate.down,
+                    4 if archived => r.counter.up,
+                    4 => r.rate.up,
+                    _ => r.counter.total(),
+                };
+                let ord = key(a)
+                    .cmp(&key(b))
+                    .then_with(|| a.counter.total().cmp(&b.counter.total()));
+                if sort_desc { ord.reverse() } else { ord }
+            });
+        }
 
         // Row 1: Unified exact-height 32px toolbar row.
         let search_w = if ui.available_width() < 700. {
@@ -674,6 +793,7 @@ impl App {
             return;
         }
 
+        let mut copy_req: Option<(String, &'static str)> = None;
         if let Some(id) = &self.expanded
             && let Some(r) = rows.iter().find(|v| &v.id == id)
         {
@@ -692,6 +812,12 @@ impl App {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if secondary_button(ui, p, "收起").clicked() {
                                 close_detail = true;
+                            }
+                            if !r.ip.is_empty() && secondary_button(ui, p, "复制 IP").clicked() {
+                                copy_req = Some((format!("{}:{}", r.ip, r.port), "目标地址"));
+                            }
+                            if secondary_button(ui, p, "复制目标").clicked() {
+                                copy_req = Some((r.host.clone(), "目标域名"));
                             }
                         });
                     });
@@ -757,7 +883,13 @@ impl App {
 
         table_frame(p).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
-            line(ui, p, &labels, &widths, RowKind::Header, false);
+            if let Some(col) = table_header(ui, p, &labels, &widths, &[3, 4, 5], self.conn_sort) {
+                if self.conn_sort.0 == col {
+                    self.conn_sort.1 = !self.conn_sort.1;
+                } else {
+                    self.conn_sort = (col, true);
+                }
+            }
             let total_rows = rows.len();
             ScrollArea::vertical()
                 .id_salt(("connections", self.scope, self.archived))
@@ -799,6 +931,24 @@ impl App {
                             },
                             is_last,
                         );
+                        result.context_menu(|ui| {
+                            if ui.button("复制目标域名 / IP").clicked() {
+                                copy_req = Some((r.host.clone(), "目标"));
+                                ui.close();
+                            }
+                            if !r.ip.is_empty() && ui.button("复制目标 IP:端口").clicked() {
+                                copy_req = Some((format!("{}:{}", r.ip, r.port), "目标地址"));
+                                ui.close();
+                            }
+                            if ui.button("复制应用名").clicked() {
+                                copy_req = Some((r.app.clone(), "应用名"));
+                                ui.close();
+                            }
+                            if ui.button("复制代理节点").clicked() {
+                                copy_req = Some((r.node.clone(), "代理节点"));
+                                ui.close();
+                            }
+                        });
                         if result
                             .on_hover_ui(|ui| {
                                 ui.spacing_mut().item_spacing.y = 3.;
@@ -824,6 +974,9 @@ impl App {
                     }
                 });
         });
+        if let Some((text, label)) = copy_req {
+            self.copy_with_toast(ui.ctx(), &text, label);
+        }
     }
 
     fn ranking(&mut self, ui: &mut Ui, p: Palette) {
@@ -937,7 +1090,7 @@ impl App {
         }
 
         let q = self.query.to_lowercase();
-        let rows: Vec<_> = self
+        let mut rows: Vec<_> = self
             .report
             .iter()
             .filter(|v| hist || q.is_empty() || v.0.to_lowercase().contains(&q))
@@ -948,6 +1101,16 @@ impl App {
             });
             return;
         }
+        let (sort_col, sort_desc) = self.rank_sort;
+        rows.sort_by(|a, b| {
+            let ord = match sort_col {
+                0 => a.0.cmp(&b.0),
+                1 => a.1.down.cmp(&b.1.down).then_with(|| a.0.cmp(&b.0)),
+                2 => a.1.up.cmp(&b.1.up).then_with(|| a.0.cmp(&b.0)),
+                _ => a.1.total().cmp(&b.1.total()).then_with(|| b.0.cmp(&a.0)),
+            };
+            if sort_desc { ord.reverse() } else { ord }
+        });
 
         let mut sum = Flow::default();
         for r in &rows {
@@ -1013,19 +1176,32 @@ impl App {
         let is_app_col = first == "应用";
         let clickable = self.related.is_empty() && matches!(self.page, 2 | 3);
         let mut select = None;
+        let mut copy_item: Option<String> = None;
         let max_total = rows.iter().map(|r| r.1.total()).max().unwrap_or(1).max(1);
         let total_rows = rows.len();
+        let sortable_cols: &[usize] = if hist {
+            &[0, 1, 2, 3, 4]
+        } else {
+            &[1, 2, 3, 4]
+        };
 
         table_frame(p).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
-            line(
+            if let Some(clicked_col) = table_header(
                 ui,
                 p,
                 &[first, "下载", "上传", "合计", "占比"],
                 &cols,
-                RowKind::Header,
-                false,
-            );
+                sortable_cols,
+                self.rank_sort,
+            ) {
+                let col = if clicked_col == 4 { 3 } else { clicked_col };
+                if self.rank_sort.0 == col {
+                    self.rank_sort.1 = !self.rank_sort.1;
+                } else {
+                    self.rank_sort = (col, true);
+                }
+            }
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .id_salt((
@@ -1065,6 +1241,12 @@ impl App {
                             },
                             is_last,
                         );
+                        rsp.context_menu(|ui| {
+                            if ui.button(format!("复制{first}")).clicked() {
+                                copy_item = Some((*name).clone());
+                                ui.close();
+                            }
+                        });
                         if rsp.on_hover_text(name.as_str()).clicked() {
                             select = Some(name.clone());
                         }
@@ -1072,6 +1254,9 @@ impl App {
                 });
         });
 
+        if let Some(text) = copy_item {
+            self.copy_with_toast(ui.ctx(), &text, first);
+        }
         if let Some(name) = select
             && clickable
         {
@@ -1308,7 +1493,6 @@ impl App {
 const ROW_HEIGHT: f32 = 42.;
 
 enum RowKind {
-    Header,
     Connection {
         selected: bool,
         active_down: bool,
@@ -1331,7 +1515,6 @@ fn line(
     kind: RowKind,
     is_last: bool,
 ) -> Response {
-    let heading = matches!(kind, RowKind::Header);
     let clickable = matches!(
         kind,
         RowKind::Connection { .. }
@@ -1341,7 +1524,7 @@ fn line(
             }
     );
     let (r, mut rsp) = ui.allocate_exact_size(
-        vec2(ui.available_width(), if heading { 36. } else { ROW_HEIGHT }),
+        vec2(ui.available_width(), ROW_HEIGHT),
         if clickable {
             Sense::click()
         } else {
@@ -1356,8 +1539,6 @@ fn line(
     let hovered = rsp.hovered() || rsp.has_focus();
     let fill = if selected {
         p.selected
-    } else if heading {
-        p.surface_alt
     } else if hovered {
         p.surface_alt.gamma_multiply(0.75)
     } else {
@@ -1366,14 +1547,7 @@ fn line(
 
     let painter = ui.painter();
     if fill != Color32::TRANSPARENT {
-        let corner = if heading {
-            CornerRadius {
-                nw: 11,
-                ne: 11,
-                sw: 0,
-                se: 0,
-            }
-        } else if is_last {
+        let corner = if is_last {
             CornerRadius {
                 nw: 0,
                 ne: 0,
@@ -1393,11 +1567,7 @@ fn line(
         );
     }
     if !is_last {
-        painter.hline(
-            r.x_range(),
-            r.bottom(),
-            Stroke::new(1., if heading { p.edge } else { p.edge_subtle }),
-        );
+        painter.hline(r.x_range(), r.bottom(), Stroke::new(1., p.edge_subtle));
     }
 
     let numeric = if ends.len() == 6 { 3 } else { 1 };
@@ -1416,13 +1586,7 @@ fn line(
             pos2(r.left() + begin * r.width() + pad_l, r.top()),
             pos2(r.left() + end * r.width() - pad_r, r.bottom()),
         );
-        let color = if heading {
-            match i {
-                index if index == numeric => p.blue,
-                index if index == numeric + 1 => p.green,
-                _ => p.sub,
-            }
-        } else if let RowKind::Connection {
+        let color = if let RowKind::Connection {
             active_down,
             active_up,
             idle_down,
@@ -1477,11 +1641,7 @@ fn line(
                     }
                 }
             }
-            let font_size = if heading || cell.width() < 80. {
-                12.5
-            } else {
-                13.5
-            };
+            let font_size = if cell.width() < 80. { 12.5 } else { 13.5 };
             let is_active_speed = matches!(
                 kind,
                 RowKind::Connection {
@@ -1495,13 +1655,11 @@ fn line(
                     ..
                 } if i == numeric + 1
             );
-            let fid =
-                if heading || is_active_speed || i == ends.len() - 1 || (ends.len() == 5 && i == 3)
-                {
-                    font_medium(font_size)
-                } else {
-                    font_regular(font_size)
-                };
+            let fid = if is_active_speed || i == ends.len() - 1 || (ends.len() == 5 && i == 3) {
+                font_medium(font_size)
+            } else {
+                font_regular(font_size)
+            };
             right_font(
                 &painter.with_clip_rect(cell.intersect(ui.clip_rect())),
                 pos2(text_right, cell.center().y),
@@ -1525,9 +1683,7 @@ fn line(
                     _ => {}
                 }
             }
-            let fid = if heading {
-                font_medium(12.5)
-            } else if i == 0 {
+            let fid = if i == 0 {
                 font_medium(13.5)
             } else {
                 font_regular(13.5)
@@ -1537,6 +1693,92 @@ fn line(
         begin = *end;
     }
     rsp
+}
+
+fn table_header(
+    ui: &mut Ui,
+    p: Palette,
+    labels: &[&str],
+    ends: &[f32],
+    sortable: &[usize],
+    active: (usize, bool),
+) -> Option<usize> {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(
+        r,
+        CornerRadius {
+            nw: 11,
+            ne: 11,
+            sw: 0,
+            se: 0,
+        },
+        p.surface_alt,
+    );
+    painter.hline(r.x_range(), r.bottom(), Stroke::new(1., p.edge));
+
+    let numeric = if ends.len() == 6 { 3 } else { 1 };
+    let mut clicked = None;
+    let mut begin = 0.;
+    for (i, (s, end)) in labels.iter().zip(ends).enumerate() {
+        let col_rect = Rect::from_min_max(
+            pos2(r.left() + begin * r.width(), r.top()),
+            pos2(r.left() + end * r.width(), r.bottom()),
+        );
+        let pad_l = if i == 0 { 16. } else { 10. };
+        let pad_r = if i + 1 == ends.len() { 16. } else { 10. };
+        let cell = Rect::from_min_max(
+            pos2(col_rect.left() + pad_l, col_rect.top()),
+            pos2(col_rect.right() - pad_r, col_rect.bottom()),
+        );
+        let can_sort = sortable.contains(&i);
+        let is_active = can_sort && active.0 == i;
+        let mut hovered = false;
+        if can_sort {
+            let resp = ui
+                .interact(col_rect, ui.scope_id().with(("hdr", i, *s)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            hovered = resp.hovered();
+            if hovered {
+                painter.rect_filled(
+                    col_rect.shrink2(vec2(2., 3.)),
+                    6,
+                    p.hover.gamma_multiply(0.65),
+                );
+            }
+            if resp.clicked() {
+                clicked = Some(i);
+            }
+        }
+        let color = if i == numeric {
+            p.blue
+        } else if i == numeric + 1 {
+            p.green
+        } else if is_active || hovered {
+            p.text
+        } else {
+            p.sub
+        };
+        let label = if is_active {
+            format!("{s} {}", if active.1 { "▾" } else { "▴" })
+        } else {
+            (*s).to_owned()
+        };
+        let fid = font_medium(12.5);
+        if i >= numeric {
+            right_font(
+                &painter.with_clip_rect(cell.intersect(ui.clip_rect())),
+                pos2(cell.right(), cell.center().y),
+                label,
+                fid,
+                color,
+            );
+        } else {
+            ellipsis(painter, cell, &label, fid, color);
+        }
+        begin = *end;
+    }
+    clicked
 }
 
 pub struct Window<'a>(&'a mut App);
@@ -1601,6 +1843,7 @@ fn offline_app() -> App {
         Config::default(),
         Engine::offline(),
         stub,
+        false,
     )
 }
 
@@ -1789,4 +2032,37 @@ fn settings_auto_save_and_retention_confirmation() {
     assert_eq!(app.cfg.days[2], 90);
     assert_eq!(display_app_name("Chrome.exe"), "Chrome");
     assert_eq!(display_app_name("未知应用"), "未知应用");
+
+    // 5. Window size memory, DB compaction, and floating lock persist cleanly.
+    app.last_window_size = Some([1320.4, 840.2]);
+    app.save_window_size();
+    assert_eq!(app.saved_window_size(), [1320., 840.]);
+    assert_eq!(app.db.load().unwrap().window_size, Some([1320., 840.]));
+    let mut locked = app.edit.clone();
+    locked.float_locked = true;
+    assert!(app.apply_config(Some(&ctx), locked, None, "已自动保存"));
+    assert!(app.db.load().unwrap().float_locked);
+    app.compact_db().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn startup_flag_starts_hidden() {
+    use std::sync::mpsc;
+    let stub = Desktop {
+        signal: 0,
+        send: mpsc::channel().0,
+        events: mpsc::channel().1,
+        worker: None,
+    };
+    let db = Db::open(std::path::Path::new(":memory:")).unwrap();
+    let app = App::with_services(
+        PathBuf::from(":memory:"),
+        db,
+        Config::default(),
+        Engine::offline(),
+        stub,
+        true,
+    );
+    assert!(app.hidden);
 }

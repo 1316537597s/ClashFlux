@@ -37,15 +37,20 @@ fn run() -> anyhow::Result<()> {
         }
         Err(e) => return Err(e.into()),
     }
+    let launched_at_startup = std::env::args().any(|a| a == "--startup");
     let path = dir.join("clashflux.sqlite");
     let db = store::Db::open(&path)?;
     let cfg = db.load()?;
+    if cfg.autostart {
+        platform::sync_autostart();
+    }
     let wake = engine::Wake::new();
-    let mut app = app::App::new(path, db, cfg, wake.clone())?;
+    let mut app = app::App::new(path, db, cfg, wake.clone(), launched_at_startup)?;
     while app.wait_for_window() {
+        let size = app.saved_window_size();
         let opts = eframe::NativeOptions {
             viewport: eframe::egui::ViewportBuilder::default()
-                .with_inner_size([1180., 754.])
+                .with_inner_size(size)
                 .with_min_inner_size([834., 575.])
                 .with_icon(eframe::egui::IconData {
                     rgba: desktop::logo(64),

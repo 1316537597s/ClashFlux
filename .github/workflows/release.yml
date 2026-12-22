@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      - name: Check format, clippy, and tests
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --release --locked --all-targets -- -D warnings
+          cargo test --release --locked
+
+      - name: Build static-CRT portable EXE
+        shell: pwsh
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+        run: |
+          $tag = if ("${{ inputs.tag }}" -ne "") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Force release-assets | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\ClashFlux.exe "release-assets\ClashFlux-$tag-windows-x64.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: release-assets/*
+
+  linux:
+    name: Build Linux x86_64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Check format, clippy, and tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --release --locked --all-targets -- -D warnings
+          cargo test --release --locked
+
+      - name: Build Linux x86_64 package
+        run: |
+          TAG="${{ inputs.tag != '' && inputs.tag || github.ref_name }}"
+          cargo build --locked --release
+          mkdir -p "release-stage/ClashFlux-${TAG}-linux-x86_64" release-assets
+          cp target/release/ClashFlux LICENSE README.md "release-stage/ClashFlux-${TAG}-linux-x86_64/"
+          chmod +x "release-stage/ClashFlux-${TAG}-linux-x86_64/ClashFlux"
+          tar -C release-stage -czf "release-assets/ClashFlux-${TAG}-linux-x86_64.tar.gz" "ClashFlux-${TAG}-linux-x86_64"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: release-assets/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate checksums and release notes
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag != '' && inputs.tag || github.ref_name }}"
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
+          python3 - "$TAG" > release-notes.md <<'PY'
+          import re, sys
+          tag = sys.argv[1]
+          try:
+              text = open("CHANGELOG.md", encoding="utf-8").read()
+          except FileNotFoundError:
+              sys.exit(0)
+          m = re.search(rf"^## {re.escape(tag)}\b.*?(?=^## |\Z)", text, flags=re.M | re.S)
+          if m:
+              body = re.sub(r"^## [^\n]+\n+", "", m.group(0)).strip()
+              print(body)
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag != '' && inputs.tag || github.ref_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+          elif [ -s release-notes.md ]; then
+            gh release create "$TAG" artifacts/* --title "ClashFlux $TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" artifacts/* --title "ClashFlux $TAG" --generate-notes
+          fi

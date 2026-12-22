@@ -135,6 +135,14 @@ impl Db {
         tx.commit()?;
         Ok(())
     }
+    pub fn compact(&mut self) -> Result<()> {
+        self.0.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE);
+             VACUUM;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )?;
+        Ok(())
+    }
     #[cfg(test)]
     pub fn record(
         &mut self,

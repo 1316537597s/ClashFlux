@@ -2,16 +2,20 @@ use crate::engine::Wake;
 use crate::model::*;
 use std::sync::mpsc;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum Action {
     Show,
     Quit,
     Bar(bool),
     Float(bool),
     FloatPos(i32, i32),
+    FloatLock(bool),
+    FloatReset,
     Problem(String),
 }
 
 #[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Display {
     pub config: Config,
     pub rates: [Option<Flow>; 3],
@@ -153,6 +157,7 @@ mod win {
 
     const NOTIFY: u32 = WM_APP + 1;
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+    const WM_DISPLAYCHANGE_MSG: u32 = 0x007E;
     const SHADOW_PAD_DIP: f32 = 8.0;
 
     struct MetricRow {
@@ -180,7 +185,18 @@ mod win {
         static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
         static RESTART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static THEME_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static DISPLAY_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static TRAY_MESSAGE: u32 = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
+    }
+
+    fn tray_tooltip(d: &Display) -> String {
+        if let Some(f) = d.rates[1] {
+            format!("ClashFlux\n代理 ↓ {}  ↑ {}", speed(f.down), speed(f.up))
+        } else if let Some(f) = d.rates[0] {
+            format!("ClashFlux\n网卡 ↓ {}  ↑ {}", speed(f.down), speed(f.up))
+        } else {
+            "ClashFlux · 点击打开，右键菜单".into()
+        }
     }
 
     fn emit(action: Action) {
@@ -1355,6 +1371,10 @@ mod win {
                 THEME_DIRTY.set(true);
                 return 0;
             }
+            if msg == WM_DISPLAYCHANGE_MSG {
+                DISPLAY_DIRTY.set(true);
+                return 0;
+            }
             if msg == WM_DPICHANGED {
                 if lp != 0 {
                     let rc = &*(lp as *const RECT);
@@ -1426,11 +1446,22 @@ mod win {
                     0
                 }
                 WM_LBUTTONDOWN if msg != NOTIFY => {
-                    if STATE.with_borrow(|s| s.as_ref().is_some_and(|s| h == s.floating)) {
-                        ReleaseCapture();
-                        SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
-                    } else {
-                        emit(Action::Show);
+                    let action = STATE.with_borrow(|s| {
+                        s.as_ref().map(|s| {
+                            if h == s.floating {
+                                if s.display.config.float_locked { 0 } else { 1 }
+                            } else {
+                                2
+                            }
+                        })
+                    });
+                    match action {
+                        Some(1) => {
+                            ReleaseCapture();
+                            SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+                        }
+                        Some(2) => emit(Action::Show),
+                        _ => {}
                     }
                     0
                 }
@@ -1470,9 +1501,15 @@ mod win {
                     0
                 }
                 WM_RBUTTONUP => {
-                    let (bar, float) = STATE.with_borrow(|s| {
+                    let (bar, float, locked) = STATE.with_borrow(|s| {
                         s.as_ref()
-                            .map(|s| (s.display.config.taskbar, s.display.config.floating))
+                            .map(|s| {
+                                (
+                                    s.display.config.taskbar,
+                                    s.display.config.floating,
+                                    s.display.config.float_locked,
+                                )
+                            })
                             .unwrap_or_default()
                     });
                     let mut pt = POINT::default();
@@ -1482,7 +1519,6 @@ mod win {
                         (1, "打开 ClashFlux", false),
                         (2, "任务栏网速", bar),
                         (3, "桌面悬浮窗", float),
-                        (4, "退出监测", false),
                     ] {
                         AppendMenuW(
                             menu,
@@ -1491,6 +1527,18 @@ mod win {
                             wide(label).as_ptr(),
                         );
                     }
+                    if float {
+                        AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
+                        AppendMenuW(
+                            menu,
+                            if locked { MF_CHECKED } else { MF_STRING },
+                            5,
+                            wide("锁定悬浮窗位置").as_ptr(),
+                        );
+                        AppendMenuW(menu, MF_STRING, 6, wide("重置悬浮窗位置").as_ptr());
+                    }
+                    AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
+                    AppendMenuW(menu, MF_STRING, 4, wide("退出监测").as_ptr());
                     SetForegroundWindow(h);
                     let selection = TrackPopupMenu(
                         menu,
@@ -1507,6 +1555,8 @@ mod win {
                         2 => emit(Action::Bar(!bar)),
                         3 => emit(Action::Float(!float)),
                         4 => emit(Action::Quit),
+                        5 => emit(Action::FloatLock(!locked)),
+                        6 => emit(Action::FloatReset),
                         _ => {}
                     }
                     0
@@ -1593,6 +1643,8 @@ mod win {
             let mut float_visible = false;
             let mut bar_visible = false;
             let mut last_bar_rect = (0, 0, 0, 0);
+            let mut temp_tray_until: Option<std::time::Instant> = None;
+            let mut last_tip = String::new();
 
             STATE.replace(Some(State {
                 ctx,
@@ -1610,7 +1662,13 @@ mod win {
             'messages: loop {
                 let taskbar_active =
                     STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.display.config.taskbar));
-                let timeout = if taskbar_active { 250 } else { u32::MAX };
+                let timeout = if taskbar_active {
+                    250
+                } else if temp_tray_until.is_some() {
+                    1000
+                } else {
+                    u32::MAX
+                };
                 if signal != 0 {
                     let event = signal as HANDLE;
                     MsgWaitForMultipleObjectsEx(
@@ -1638,6 +1696,7 @@ mod win {
 
                 if RESTART.replace(false) {
                     added = false;
+                    last_tip.clear();
                 }
                 let mut theme_changed = false;
                 if THEME_DIRTY.replace(false) {
@@ -1652,6 +1711,10 @@ mod win {
                         }
                     });
                 }
+                let display_changed = DISPLAY_DIRTY.replace(false);
+                if display_changed {
+                    last_bar_rect = (0, 0, 0, 0);
+                }
 
                 let mut latest = None;
                 let mut notices = Vec::new();
@@ -1663,14 +1726,33 @@ mod win {
                     latest = Some(d);
                 }
 
+                let now_inst = std::time::Instant::now();
+                if temp_tray_until.is_some_and(|until| now_inst >= until) {
+                    temp_tray_until = None;
+                }
+
                 let has_new_data = latest.is_some();
+                let mut reset_float_pos = false;
                 if let Some(mut d) = latest {
                     d.notices = notices;
-                    field(&mut ni.szTip, "ClashFlux · 点击打开，右键菜单");
-                    ni.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-                    if d.config.tray || !d.notices.is_empty() {
+                    let tip = tray_tooltip(&d);
+                    if !d.notices.is_empty() && !d.config.tray {
+                        temp_tray_until = Some(now_inst + std::time::Duration::from_secs(12));
+                    }
+                    let want_tray = d.config.tray || temp_tray_until.is_some();
+                    if want_tray {
                         if !added {
+                            field(&mut ni.szTip, &tip);
+                            ni.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
                             added = Shell_NotifyIconW(NIM_ADD, &ni) != 0;
+                            if added {
+                                last_tip.clone_from(&tip);
+                            }
+                        } else if tip != last_tip {
+                            field(&mut ni.szTip, &tip);
+                            ni.uFlags = NIF_TIP;
+                            Shell_NotifyIconW(NIM_MODIFY, &ni);
+                            last_tip.clone_from(&tip);
                         }
                         if !d.notices.is_empty() {
                             ni.uFlags = NIF_INFO;
@@ -1682,18 +1764,29 @@ mod win {
                     } else if added {
                         Shell_NotifyIconW(NIM_DELETE, &ni);
                         added = false;
+                        last_tip.clear();
                     }
                     d.notices.clear();
 
                     STATE.with_borrow_mut(|s| {
                         let s = s.as_mut().unwrap();
-                        if s.float_pos.is_none()
+                        if s.display.config.float_pos.is_some() && d.config.float_pos.is_none() {
+                            s.float_pos = None;
+                            reset_float_pos = true;
+                        } else if s.float_pos.is_none()
                             && let Some([fx, fy]) = d.config.float_pos
                         {
                             s.float_pos = Some((fx, fy));
                         }
                         s.display = d;
                     });
+                } else if added && temp_tray_until.is_none() {
+                    let tray_on = STATE.with_borrow(|s| s.as_ref().unwrap().display.config.tray);
+                    if !tray_on {
+                        Shell_NotifyIconW(NIM_DELETE, &ni);
+                        added = false;
+                        last_tip.clear();
+                    }
                 }
 
                 // 1. Update Taskbar Docked Overlay (on new data, theme change, or 250ms keepalive).
@@ -1770,22 +1863,27 @@ mod win {
                 let float_enabled =
                     STATE.with_borrow(|s| s.as_ref().unwrap().display.config.floating);
                 if float_enabled {
-                    if !float_visible || has_new_data || theme_changed {
-                        let mut initial_pos = None;
+                    if !float_visible
+                        || has_new_data
+                        || theme_changed
+                        || display_changed
+                        || reset_float_pos
+                    {
+                        let mut reposition = None;
                         STATE.with_borrow_mut(|s| {
                             let s = s.as_mut().unwrap();
                             let scale = GetDpiForWindow(floating).max(96) as f32 / 96.;
                             let (fw, fh) = render_floating(s, None);
-                            if !float_visible {
+                            if !float_visible || display_changed || reset_float_pos {
                                 let (px, py) = match s.float_pos {
                                     Some((sx, sy)) => clamp_to_work_area(sx, sy, fw, fh),
                                     None => default_float_pos(fw, fh, scale),
                                 };
                                 s.float_pos = Some((px, py));
-                                initial_pos = Some((px, py, fw, fh));
+                                reposition = Some((px, py, fw, fh));
                             }
                         });
-                        if let Some((px, py, fw, fh)) = initial_pos {
+                        if let Some((px, py, fw, fh)) = reposition {
                             SetWindowPos(
                                 floating,
                                 HWND_TOPMOST,

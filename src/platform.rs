@@ -254,6 +254,62 @@ mod win {
         }
         Ok(())
     }
+    pub fn sync_autostart() {
+        use windows_sys::Win32::System::Registry::*;
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let expected = format!("\"{}\" --startup", exe.display());
+        let mut key = null_mut();
+        let needs_update = unsafe {
+            let k = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+            if RegOpenKeyExW(HKEY_CURRENT_USER, k.as_ptr(), 0, KEY_READ, &mut key) != 0 {
+                true
+            } else {
+                let name = wide("ClashFlux");
+                let mut kind = 0u32;
+                let mut bytes = 0u32;
+                let ok = RegQueryValueExW(
+                    key,
+                    name.as_ptr(),
+                    null_mut(),
+                    &mut kind,
+                    null_mut(),
+                    &mut bytes,
+                ) == 0
+                    && kind == REG_SZ
+                    && bytes >= 2;
+                let current = if ok {
+                    let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+                    if RegQueryValueExW(
+                        key,
+                        name.as_ptr(),
+                        null_mut(),
+                        &mut kind,
+                        buf.as_mut_ptr().cast(),
+                        &mut bytes,
+                    ) == 0
+                    {
+                        Some(decode(&buf))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                RegCloseKey(key);
+                current.as_deref() != Some(expected.as_str())
+            }
+        };
+        if needs_update {
+            let _ = autostart(true);
+        }
+    }
+    pub fn open_folder(dir: &std::path::Path) {
+        if dir.exists() {
+            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+        }
+    }
 }
 #[cfg(windows)]
 pub use win::*;
@@ -266,7 +322,28 @@ pub fn owners() -> Owners {
     }
 }
 #[cfg(not(windows))]
+fn default_route_interfaces() -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    let Ok(text) = std::fs::read_to_string("/proc/net/route") else {
+        return set;
+    };
+    for line in text.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let (Some(iface), Some(dest), _, Some(flags)) =
+            (cols.next(), cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        if dest == "00000000" && u32::from_str_radix(flags, 16).is_ok_and(|f| f & 0x2 != 0) {
+            set.insert(iface.to_owned());
+        }
+    }
+    set
+}
+#[cfg(not(windows))]
 pub fn adapters() -> Vec<Adapter> {
+    let gateways = default_route_interfaces();
+    let has_sys_net = std::path::Path::new("/sys/class/net").is_dir();
     std::fs::read_to_string("/proc/net/dev")
         .unwrap_or_default()
         .lines()
@@ -276,11 +353,26 @@ pub fn adapters() -> Vec<Adapter> {
             if name == "lo" {
                 return None;
             }
+            if has_sys_net {
+                let state = std::fs::read_to_string(format!("/sys/class/net/{name}/operstate"))
+                    .unwrap_or_default();
+                if matches!(state.trim(), "down" | "notpresent" | "lowerlayerdown") {
+                    return None;
+                }
+            }
+            let hardware = if has_sys_net {
+                std::path::Path::new(&format!("/sys/class/net/{name}/device")).exists()
+            } else {
+                !(name.starts_with("tun")
+                    || name.starts_with("docker")
+                    || name.starts_with("br-")
+                    || name.starts_with("veth"))
+            };
             let mut iter = fields.split_whitespace();
             Some(Adapter {
                 name: name.into(),
-                route: false,
-                hardware: !name.starts_with("tun"),
+                route: gateways.contains(name),
+                hardware,
                 value: Flow {
                     down: iter.next()?.parse().ok()?,
                     up: iter.nth(7)?.parse().ok()?,
@@ -290,8 +382,68 @@ pub fn adapters() -> Vec<Adapter> {
         .collect()
 }
 #[cfg(not(windows))]
-pub fn autostart(_: bool) -> anyhow::Result<()> {
-    anyhow::bail!("请使用桌面环境配置自启")
+fn desktop_autostart_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".config"))
+        })?;
+    Some(base.join("autostart").join("clashflux.desktop"))
+}
+#[cfg(not(windows))]
+pub fn autostart(on: bool) -> anyhow::Result<()> {
+    let path =
+        desktop_autostart_path().ok_or_else(|| anyhow::anyhow!("无法确定当前用户的自启目录"))?;
+    if !on {
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let exe = std::env::current_exe()?;
+    let escaped = exe
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let content = format!(
+        "[Desktop Entry]\nType=Application\nVersion=1.0\nName=ClashFlux\nComment=Desktop Traffic Monitor for Clash Verge and Mihomo\nExec=\"{escaped}\" --startup\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    );
+    std::fs::write(&path, content)?;
+    Ok(())
+}
+#[cfg(not(windows))]
+pub fn sync_autostart() {
+    let Some(path) = desktop_autostart_path() else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let escaped = exe
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let expected = format!("Exec=\"{escaped}\" --startup");
+    let matches = std::fs::read_to_string(&path)
+        .map(|s| s.lines().any(|l| l == expected))
+        .unwrap_or(false);
+    if !matches {
+        let _ = autostart(true);
+    }
+}
+#[cfg(not(windows))]
+pub fn open_folder(dir: &std::path::Path) {
+    if dir.exists() {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
 }
 #[cfg(not(windows))]
 pub fn protect(input: &[u8], _: bool) -> anyhow::Result<Vec<u8>> {
@@ -305,29 +457,32 @@ pub fn protect(input: &[u8], _: bool) -> anyhow::Result<Vec<u8>> {
 /// Share system font pages with the OS instead of copying entire CJK font
 /// collections to the process heap on every window open.
 pub fn font_blob(path: &str) -> Option<eframe::egui::epaint::text::Blob> {
+    struct FontFile {
+        bytes: memmap2::Mmap,
+        _file: std::fs::File,
+    }
+    impl AsRef<[u8]> for FontFile {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
     #[cfg(windows)]
-    {
+    let file = {
         use std::os::windows::fs::OpenOptionsExt;
-        struct FontFile {
-            bytes: memmap2::Mmap,
-            _file: std::fs::File,
-        }
-        impl AsRef<[u8]> for FontFile {
-            fn as_ref(&self) -> &[u8] {
-                &self.bytes
-            }
-        }
         // FILE_SHARE_READ | FILE_SHARE_DELETE. Deny concurrent writes while
         // allowing Windows to replace the file without mutating our mapping.
-        if let Ok(file) = std::fs::File::options()
+        std::fs::File::options()
             .read(true)
             .share_mode(1 | 4)
             .open(path)
-        {
-            // SAFETY: keep the write-denying handle for the mapping's lifetime.
-            if let Ok(bytes) = unsafe { memmap2::Mmap::map(&file) } {
-                return Some(std::sync::Arc::new(FontFile { bytes, _file: file }));
-            }
+            .ok()
+    };
+    #[cfg(not(windows))]
+    let file = std::fs::File::open(path).ok();
+    if let Some(file) = file {
+        // SAFETY: system font files are immutable; handle stays alive for mapping lifetime.
+        if let Ok(bytes) = unsafe { memmap2::Mmap::map(&file) } {
+            return Some(std::sync::Arc::new(FontFile { bytes, _file: file }));
         }
     }
     Some(std::sync::Arc::new(std::fs::read(path).ok()?))

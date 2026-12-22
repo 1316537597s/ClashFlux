@@ -283,37 +283,34 @@ impl App {
                         let mut v = self.scope.saturating_sub(1);
                         segment(ui, p, &mut v, &SCOPES[1..], 66.);
                         self.scope = v + 1;
-                    } else if self.page == 7 {
-                        if let Some(at) = self.saved_at {
-                            let elapsed = at.elapsed();
-                            if elapsed < std::time::Duration::from_secs(3) {
-                                let label = if self.notice.is_empty() {
-                                    "已自动保存"
-                                } else {
-                                    &self.notice
-                                };
-                                pill_badge(
-                                    ui,
-                                    p.green.gamma_multiply(if p.dark { 0.18 } else { 0.12 }),
-                                    p.green,
-                                    &format!("✓  {label}"),
-                                );
-                                ui.ctx().request_repaint_after(
-                                    std::time::Duration::from_secs(3).saturating_sub(elapsed),
-                                );
+                    }
+                    if let Some(at) = self.saved_at {
+                        let elapsed = at.elapsed();
+                        let ttl =
+                            std::time::Duration::from_secs(if self.page == 7 { 3 } else { 2 });
+                        if elapsed < ttl {
+                            let label = if self.notice.is_empty() {
+                                "已自动保存"
                             } else {
-                                self.saved_at = None;
-                                if self.notice == "已自动保存" {
-                                    self.notice.clear();
-                                }
-                            }
-                        } else {
-                            ui.label(
-                                RichText::new("修改即自动保存")
-                                    .font(font_regular(12.5))
-                                    .color(p.muted),
+                                &self.notice
+                            };
+                            pill_badge(
+                                ui,
+                                p.green.gamma_multiply(if p.dark { 0.18 } else { 0.12 }),
+                                p.green,
+                                &format!("✓  {label}"),
                             );
+                            ui.ctx().request_repaint_after(ttl.saturating_sub(elapsed));
+                        } else {
+                            self.saved_at = None;
+                            self.notice.clear();
                         }
+                    } else if self.page == 7 {
+                        ui.label(
+                            RichText::new("修改即自动保存")
+                                .font(font_regular(12.5))
+                                .color(p.muted),
+                        );
                     }
                 });
             },
@@ -340,7 +337,7 @@ impl App {
                 ui.add_space(2.);
             }
         }
-        if !self.notice.is_empty() && self.page != 7 {
+        if !self.notice.is_empty() && self.saved_at.is_none() && self.page != 7 {
             status_banner(ui, p, p.green, &self.notice);
             ui.add_space(2.);
         }

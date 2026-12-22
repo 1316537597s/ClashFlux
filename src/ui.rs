@@ -213,6 +213,55 @@ pub fn fonts(ctx: &Context) {
         } else {
             latin_weights[3] = latin_weights[2].clone();
         }
+        if !loaded[0] {
+            if let Some(blob) = read_font_blob(
+                &root,
+                "/usr/share/fonts/truetype/ubuntu/Ubuntu[wdth,wght].ttf",
+            ) {
+                let specs = [
+                    ("ui_latin_400", 400.0),
+                    ("ui_latin_500", 500.0),
+                    ("ui_latin_600", 600.0),
+                    ("ui_latin_700", 700.0),
+                ];
+                for (i, (name, wght)) in specs.into_iter().enumerate() {
+                    defs.font_data.insert(
+                        name.into(),
+                        FontData::from_blob(blob.clone(), 0)
+                            .tweak(cjk_tweak(1.0, 0.0, Some(wght)))
+                            .into(),
+                    );
+                    latin_weights[i] = Some(name.into());
+                }
+            } else if let Some(blob) =
+                read_font_blob(&root, "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+            {
+                defs.font_data.insert(
+                    "ui_latin_400".into(),
+                    FontData::from_blob(blob, 0)
+                        .tweak(cjk_tweak(0.96, 0.0, None))
+                        .into(),
+                );
+                latin_weights[0] = Some("ui_latin_400".into());
+                latin_weights[1] = Some("ui_latin_400".into());
+                if let Some(bold) = read_font_blob(
+                    &root,
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                ) {
+                    defs.font_data.insert(
+                        "ui_latin_700".into(),
+                        FontData::from_blob(bold, 0)
+                            .tweak(cjk_tweak(0.96, 0.0, None))
+                            .into(),
+                    );
+                    latin_weights[2] = Some("ui_latin_700".into());
+                    latin_weights[3] = Some("ui_latin_700".into());
+                } else {
+                    latin_weights[2] = Some("ui_latin_400".into());
+                    latin_weights[3] = Some("ui_latin_400".into());
+                }
+            }
+        }
     }
 
     let mut cjk_weights: [Option<String>; 4] = [None, None, None, None];
@@ -254,11 +303,50 @@ pub fn fonts(ctx: &Context) {
             cjk_weights[2] = Some("ui_cjk_400".into());
             cjk_weights[3] = Some("ui_cjk_400".into());
         }
-    } else if let Some(blob) = read_font_blob(
+    } else if let Some(reg_blob) = read_font_blob(
         &root,
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    )
-    .or_else(|| read_font_blob(&root, "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"))
+    ) {
+        // Index 2 in Noto Sans CJK TTC is Simplified Chinese (SC).
+        defs.font_data.insert(
+            "ui_cjk_400".into(),
+            FontData::from_blob(reg_blob, 2)
+                .tweak(cjk_tweak(0.95, 0.0, None))
+                .into(),
+        );
+        cjk_weights[0] = Some("ui_cjk_400".into());
+        let med_name = if let Some(med_blob) = read_font_blob(
+            &root,
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+        ) {
+            defs.font_data.insert(
+                "ui_cjk_500".into(),
+                FontData::from_blob(med_blob, 2)
+                    .tweak(cjk_tweak(0.95, 0.0, None))
+                    .into(),
+            );
+            "ui_cjk_500"
+        } else {
+            "ui_cjk_400"
+        };
+        cjk_weights[1] = Some(med_name.into());
+        if let Some(bold_blob) =
+            read_font_blob(&root, "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc")
+        {
+            defs.font_data.insert(
+                "ui_cjk_700".into(),
+                FontData::from_blob(bold_blob, 2)
+                    .tweak(cjk_tweak(0.95, 0.0, None))
+                    .into(),
+            );
+            cjk_weights[2] = Some("ui_cjk_700".into());
+            cjk_weights[3] = Some("ui_cjk_700".into());
+        } else {
+            cjk_weights[2] = Some(med_name.into());
+            cjk_weights[3] = Some(med_name.into());
+        }
+    } else if let Some(blob) =
+        read_font_blob(&root, "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc")
     {
         defs.font_data.insert(
             "ui_cjk_400".into(),
@@ -274,8 +362,10 @@ pub fn fonts(ctx: &Context) {
         ];
     }
 
-    let mono_blob =
-        read_font_blob(&root, "CascadiaMono.ttf").or_else(|| read_font_blob(&root, "consola.ttf"));
+    let mono_blob = read_font_blob(&root, "CascadiaMono.ttf")
+        .or_else(|| read_font_blob(&root, "consola.ttf"))
+        .or_else(|| read_font_blob(&root, "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"))
+        .or_else(|| read_font_blob(&root, "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf"));
     if let Some(blob) = mono_blob {
         defs.font_data.insert(
             "ui_mono".into(),

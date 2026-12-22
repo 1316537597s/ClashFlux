@@ -187,7 +187,7 @@ impl App {
                 ui,
                 p,
                 "界面主题",
-                "切换浅色、深色或跟随 Windows 系统外观",
+                "切换浅色、深色或跟随系统外观",
                 false,
                 |ui| {
                     if segment_card(
@@ -264,7 +264,7 @@ impl App {
                     ui,
                     p,
                     "开机自动启动",
-                    "登录当前 Windows 账户时自动运行，移动程序前请先关闭",
+                    "登录当前 Windows 账户时自动静默启动，移动程序后自动更新路径",
                     true,
                     |ui| {
                         if toggle_switch(ui, p, &mut self.edit.autostart).changed() {
@@ -280,6 +280,21 @@ impl App {
                     true,
                     |ui| {
                         if toggle_switch(ui, p, &mut self.edit.hidden).changed() {
+                            save_now = true;
+                        }
+                    },
+                );
+            });
+        } else {
+            setting_group(ui, p, "启动设置", |ui| {
+                setting_row(
+                    ui,
+                    p,
+                    "开机自动启动",
+                    "写入 XDG 自启项（~/.config/autostart/clashflux.desktop）",
+                    false,
+                    |ui| {
+                        if toggle_switch(ui, p, &mut self.edit.autostart).changed() {
                             save_now = true;
                         }
                     },
@@ -575,6 +590,27 @@ impl App {
                     );
                 }
             });
+
+            if floating && self.edit.floating {
+                setting_row(
+                    ui,
+                    p,
+                    "锁定悬浮窗位置",
+                    "防止桌面操作时误拖动，双击仍可打开主窗口",
+                    true,
+                    |ui| {
+                        if toggle_switch(ui, p, &mut self.edit.float_locked).changed() {
+                            save_now = true;
+                        }
+                        if self.edit.float_pos.is_some()
+                            && secondary_button(ui, p, "重置位置").clicked()
+                        {
+                            self.edit.float_pos = None;
+                            save_now = true;
+                        }
+                    },
+                );
+            }
 
             if !floating && self.edit.taskbar && !shell_problem.is_empty() {
                 row_divider(ui, p);
@@ -917,6 +953,7 @@ impl App {
         .sum();
         let total_rows: u64 = self.counts.iter().sum();
         let mut next_retention: Option<[i32; 6]> = None;
+        let mut request_compact = false;
 
         card(p)
             .inner_margin(Margin::symmetric(18, 15))
@@ -970,6 +1007,14 @@ impl App {
                             .clicked()
                         {
                             next_retention = Some(Config::default().days);
+                        }
+                        if secondary_button(ui, p, "整理数据库")
+                            .on_hover_text(
+                                "合并 WAL 日志并执行 VACUUM 回收已删除记录占用的磁盘空间",
+                            )
+                            .clicked()
+                        {
+                            request_compact = true;
                         }
                     });
                 });
@@ -1071,6 +1116,17 @@ impl App {
             .color(p.muted),
         );
 
+        if request_compact {
+            match self.compact_db() {
+                Ok(()) => {
+                    self.error.clear();
+                    self.notice = "数据库已压缩整理".into();
+                    self.saved_at = Some(Instant::now());
+                    self.dirty = true;
+                }
+                Err(e) => self.error = format!("整理数据库失败：{e}"),
+            }
+        }
         if let Some(days) = next_retention {
             self.apply_retention_change(ui.ctx(), days);
         }
@@ -1104,28 +1160,41 @@ impl App {
                                 p.blue,
                                 concat!("v", env!("CARGO_PKG_VERSION")),
                             );
+                            pill_badge(
+                                ui,
+                                p.green.gamma_multiply(if p.dark { 0.18 } else { 0.11 }),
+                                p.green,
+                                "MIT License",
+                            );
                         });
                         ui.label(
                             RichText::new(
-                                "轻量级 Windows 本地桌面流量监控工具 · 适配 Clash Verge 与 Mihomo",
+                                "轻量级本地桌面流量监控工具 · 适配 Clash Verge 与 Mihomo",
                             )
                             .font(font_regular(13.5))
                             .color(p.sub),
                         );
-                        ui.hyperlink_to(
-                            RichText::new(env!("CARGO_PKG_REPOSITORY"))
-                                .font(font_mono(12.5))
-                                .color(p.blue),
-                            env!("CARGO_PKG_REPOSITORY"),
-                        );
-                    });
-                    if cfg!(windows) {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if secondary_button(ui, p, "打开数据目录").clicked() {
-                                open_data_dir = true;
-                            }
+                        ui.horizontal(|ui| {
+                            ui.hyperlink_to(
+                                RichText::new(env!("CARGO_PKG_REPOSITORY"))
+                                    .font(font_mono(12.5))
+                                    .color(p.blue),
+                                env!("CARGO_PKG_REPOSITORY"),
+                            );
+                            ui.label(RichText::new("·").font(font_regular(12.5)).color(p.muted));
+                            ui.hyperlink_to(
+                                RichText::new("查看发布页 (Releases)")
+                                    .font(font_medium(12.5))
+                                    .color(p.blue),
+                                concat!(env!("CARGO_PKG_REPOSITORY"), "/releases"),
+                            );
                         });
-                    }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if secondary_button(ui, p, "打开数据目录").clicked() {
+                            open_data_dir = true;
+                        }
+                    });
                 });
             });
         ui.add_space(8.);
@@ -1163,15 +1232,9 @@ impl App {
             }
         });
 
-        #[cfg(windows)]
-        if open_data_dir
-            && let Some(dir) = self.path.parent()
-            && dir.exists()
-        {
-            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+        if open_data_dir && let Some(dir) = self.path.parent() {
+            crate::platform::open_folder(dir);
         }
-        #[cfg(not(windows))]
-        let _ = open_data_dir;
     }
 
     fn confirm_cleanup(&mut self, ui: &mut Ui, p: Palette, i: usize) {
