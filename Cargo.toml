@@ -4,6 +4,7 @@ version = "0.2.1"
 edition = "2024"
 rust-version = "1.96"
 description = "Windows desktop traffic monitor for Clash Verge and Mihomo"
+license = "MIT"
 repository = "https://github.com/1316537597s/ClashFlux"
 
 [[bin]]
