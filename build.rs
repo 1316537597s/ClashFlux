@@ -51,11 +51,11 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "1316537597s"
+            VALUE "CompanyName", "luvhoney"
             VALUE "FileDescription", "ClashFlux - Desktop Traffic Monitor for Clash Verge and Mihomo"
             VALUE "FileVersion", "{version}"
             VALUE "InternalName", "ClashFlux"
-            VALUE "LegalCopyright", "Copyright (c) 2026 1316537597s (MIT License)"
+            VALUE "LegalCopyright", "Copyright (c) 2026 luvhoney (MIT License)"
             VALUE "OriginalFilename", "ClashFlux.exe"
             VALUE "ProductName", "ClashFlux"
             VALUE "ProductVersion", "{version}"

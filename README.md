@@ -1,6 +1,6 @@
 # ClashFlux
 
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x86__64-0078D4?style=flat-square)](https://github.com/1316537597s/ClashFlux/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x86__64-0078D4?style=flat-square)](https://github.com/luvhoney/ClashFlux/releases)
 [![Built with Rust](https://img.shields.io/badge/Rust-egui%20%2B%20SQLite-DEA584?style=flat-square)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10B981?style=flat-square)](LICENSE)
 
@@ -44,7 +44,7 @@
 
 ## 快速开始
 
-1. 前往 [Releases](https://github.com/1316537597s/ClashFlux/releases) 下载对应平台的最新便携包（Windows 为单个 `ClashFlux.exe`，Ubuntu / Linux 为 `.tar.gz` 压缩包；或按文末步骤从源码构建），放在当前用户可写的目录中，打开 Clash Verge 后直接运行。程序会在同级 `data` 目录创建本地 SQLite 数据库。
+1. 前往 [Releases](https://github.com/luvhoney/ClashFlux/releases) 下载对应平台的最新便携包（Windows 为单个 `ClashFlux.exe`，Ubuntu / Linux 为 `.tar.gz` 压缩包；或按文末步骤从源码构建），放在当前用户可写的目录中，打开 Clash Verge 后直接运行。程序会在同级 `data` 目录创建本地 SQLite 数据库。
 2. 查看窗口标题旁的连接状态胶囊。ClashFlux 会自动识别 Clash Verge 的本机命名管道（Windows）或 Unix 套接字（Linux）；若使用独立 Mihomo 或其他兼容内核，可在「设置 → Clash 连接」填写本机回环控制地址（例如 `127.0.0.1:9090`，**回车或移开焦点后自动保存**）。请填写控制端口，勿填写代理端口或订阅链接。
 3. 如控制接口启用了认证：Windows 在同一页输入 Secret 即可自动经 DPAPI 加密保存；Linux 请通过环境变量 `CLASHFLUX_SECRET` 传入。更改控制地址后需重新输入。
 4. 在「流量概览」右上角切换**网卡 / 代理 / 直连**。点击周期汇总卡片可直达历史统计，点击应用可查看其访问的网站；网站排行默认合并主域名，点击展开子域名后可继续反查对应应用；表格点击列头可切换升降序，右键或展开连接详情可快捷复制目标与 IP。

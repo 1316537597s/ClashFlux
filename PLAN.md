@@ -2,7 +2,7 @@
 
 ClashFlux 是面向个人用户的 Rust 桌面流量监控工具。平时从任务栏查看网速和套餐余量，需要排查流量消耗时打开主窗口，按应用、网站和代理节点查询。
 
-本文记录第一版的设计目标和推荐默认值。当前实现、运行方式和平台限制见 [README](README.md)。项目仓库为 [1316537597s/ClashFlux](https://github.com/1316537597s/ClashFlux)。
+本文记录第一版的设计目标和推荐默认值。当前实现、运行方式和平台限制见 [README](README.md)。项目仓库为 [luvhoney/ClashFlux](https://github.com/luvhoney/ClashFlux)。
 
 ## 1. 产品范围
 
