@@ -125,7 +125,7 @@ cargo test --release --locked
 - 本机运行着 Clash 时，可运行 `cargo test --release --locked live::snapshot -- --ignored --nocapture` 验证真实连接来源与数量。
 - 百万行 SQLite 回归基准：`cargo test --release --locked million_rows -- --ignored --nocapture`。
 
-更多产品规划与性能数据见 [产品方案](PLAN.md)、[性能回归报告](docs/PERFORMANCE.md) 与 [更新日志](CHANGELOG.md)。
+更多性能数据与版本记录见 [性能回归报告](docs/PERFORMANCE.md) 与 [更新日志](CHANGELOG.md)。
 
 ## 开源协议
 
